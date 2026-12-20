@@ -860,18 +860,37 @@ export function buildCommandPaletteItems(ctx: BuildCommandPaletteContext): Comma
   );
 
   // ---------------------------------------------------------------------------
-  // 5. RECENT HISTORY SNAPSHOTS
+  // 5. RECENT & TAGGED HISTORY SNAPSHOTS
   // ---------------------------------------------------------------------------
-  snapshots.slice(0, 30).forEach((s, idx) => {
+  const indexedSnapshots: AnalysisSnapshot[] = [];
+  const seenSnapshotIds = new Set<string>();
+  for (const s of snapshots) {
+    if (
+      indexedSnapshots.length < 40 ||
+      s.pinned ||
+      (s.tags && s.tags.length > 0) ||
+      Boolean(s.note)
+    ) {
+      if (!seenSnapshotIds.has(s.id)) {
+        seenSnapshotIds.add(s.id);
+        indexedSnapshots.push(s);
+      }
+      if (indexedSnapshots.length >= 200) break;
+    }
+  }
+
+  indexedSnapshots.forEach((s, idx) => {
     const isCurrent = activeSnapshot?.id === s.id;
     const subject = s.queriedEmail ?? s.queriedIp ?? s.displayDomain;
     const modeTag = (s.mode ?? 'dnssec').toUpperCase();
     const relTime = formatRelativeTime(s.capturedAt, nowMs);
+    const tags = s.tags ?? [];
+    const tagSummary = tags.length > 0 ? ` · ${tags.map((t) => `#${t}`).join(' ')}` : '';
     items.push({
       id: `history-snap-${s.id}`,
       category: 'history',
       title: `History: ${subject}`,
-      subtitle: `${modeTag} · ${s.overallStatus.toUpperCase()} · ${formatDohShortLabel(s.dohEndpoint)} · ${relTime}${s.note ? ` · "${s.note}"` : ''}`,
+      subtitle: `${modeTag} · ${s.overallStatus.toUpperCase()} · ${formatDohShortLabel(s.dohEndpoint)} · ${relTime}${tagSummary}${s.note ? ` · "${s.note}"` : ''}`,
       badge: isCurrent ? 'CURRENT' : modeTag,
       status: s.overallStatus,
       isActive: isCurrent,
@@ -879,13 +898,14 @@ export function buildCommandPaletteItems(ctx: BuildCommandPaletteContext): Comma
         'history',
         'snapshot',
         'saved',
+        ...(tags.length > 0 ? ['tag', 'incident', ...tags, ...tags.map((t) => `#${t}`)] : []),
         subject,
         s.displayDomain,
         s.mode ?? 'dnssec',
         s.overallStatus,
         s.note ?? '',
       ],
-      defaultPriority: 60 - idx * 0.5,
+      defaultPriority: Math.max(10, 60 - idx * 0.5),
       includeWhenEmpty: idx < 5,
       action: {
         type: 'select-history',

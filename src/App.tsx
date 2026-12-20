@@ -31,6 +31,7 @@ import {
   Sun,
   Terminal,
   Timer,
+  Upload,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -82,6 +83,7 @@ import { runConsensusAnalysis } from './dns/consensusAnalyzer';
 import { ANALYSIS_MODES, formatDohShortLabel, QUERYABLE_RR_TYPES } from './dns/constants';
 import { parseEmailDaneInput } from './dns/emailDane';
 import { normalizeFqdn } from './dns/encoding';
+import { classifyDroppedDnsArtifact } from './dns/fileDropRouter';
 import {
   buildFrozenPermalink,
   buildFrozenSnapshotFilename,
@@ -128,6 +130,8 @@ import { usePwaInstall } from './pwa/usePwaInstall';
 import {
   clearUnpinnedSnapshots,
   deleteSnapshot,
+  hasIndexedDbSupport,
+  hydrateSnapshotsFromIndexedDb,
   importSnapshotsFromJson,
   loadSnapshots,
   loadTheme,
@@ -340,6 +344,8 @@ export function App() {
     payload: string;
     seq: number;
   } | null>(null);
+  const [globalFileDragActive, setGlobalFileDragActive] = useState(false);
+  const fileDragDepthRef = useRef(0);
   const examplesContainerRef = useRef<HTMLDivElement | null>(null);
   const [focusedGraphTarget, setFocusedGraphTarget] = useState<string | null>(
     initialBootState.focusedTarget
@@ -1488,7 +1494,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auto-run on initial visit if URL specifies deep-link params, a #snap= permalink, or if localStorage has no snapshots yet
+  // Auto-run on initial visit if URL specifies deep-link params, a #snap= permalink, or if browser archive has no snapshots yet
   useEffect(() => {
     if (didBootRef.current) return;
     didBootRef.current = true;
@@ -1496,27 +1502,81 @@ export function App() {
       initialBootState.hasFrozenHash ||
       (typeof window !== 'undefined' && hasFrozenSnapshotHash(window.location.hash))
     ) {
+      if (hasIndexedDbSupport()) {
+        void hydrateSnapshotsFromIndexedDb().then((hydrated) => {
+          setSnapshots(hydrated);
+        });
+      }
       void hydrateFrozenHash(
         typeof window !== 'undefined' ? window.location.hash : '',
         typeof window !== 'undefined' ? window.location.search : ''
       );
       return;
     }
+
+    const { deepLink } = initialBootState;
+    const hasExplicitDeepLinkTarget =
+      deepLink.name !== null ||
+      deepLink.mode !== null ||
+      deepLink.types !== null ||
+      deepLink.dkimSelectors !== null ||
+      deepLink.dohEndpoint !== null;
+
+    if (hasIndexedDbSupport()) {
+      void (async () => {
+        const hydrated = await hydrateSnapshotsFromIndexedDb();
+        setSnapshots(hydrated);
+
+        if (!hasExplicitDeepLinkTarget && hydrated.length > 0) {
+          if (activeSnapshotRef.current !== null) return;
+          const latest = hydrated[0]!;
+          const snapMode: AnalysisMode = latest.mode ?? 'dnssec';
+          setActiveSnapshot((cur) => cur ?? latest);
+          setAnalysisMode(snapMode);
+          setDomainInput(latest.queriedEmail ?? latest.queriedIp ?? latest.displayDomain);
+          setCustomDkimSelectors(latest.customDkimSelectors ?? []);
+          if (snapMode === 'dnssec' && latest.queryTypes.length > 0) {
+            setSelectedTypes(latest.queryTypes);
+            if (latest.queryTypes.some((t) => (EXTRA_TYPES as readonly string[]).includes(t))) {
+              setShowExtraTypes(true);
+            }
+          }
+          setActiveTab(
+            deepLink.tab ??
+              (snapMode === 'mail'
+                ? 'mail'
+                : snapMode === 'web'
+                  ? 'web'
+                  : snapMode === 'consensus'
+                    ? 'consensus'
+                    : 'graph')
+          );
+          return;
+        }
+
+        if (isOffline && hydrated.length > 0) return;
+        if (untrustedDohPending) return;
+        if ((deepLink.tab === 'portfolio' || deepLink.tab === 'watch') && deepLink.name === null) {
+          return;
+        }
+        if (!isOffline && (hasExplicitDeepLinkTarget || hydrated.length === 0)) {
+          void executeAnalysis(domainInput, selectedTypes, {
+            modeOverride: initialBootState.analysisMode,
+            dkimSelectorsOverride: initialBootState.customDkimSelectors,
+            preserveFocus: Boolean(deepLink.focus),
+            pushHistory: false,
+          });
+        }
+      })();
+      return;
+    }
+
     if (isOffline && snapshots.length > 0) return;
     if (untrustedDohPending) return;
-    const { deepLink } = initialBootState;
     if ((deepLink.tab === 'portfolio' || deepLink.tab === 'watch') && deepLink.name === null) {
       return;
     }
-    if (
-      (!isOffline &&
-        (deepLink.name !== null ||
-          deepLink.mode !== null ||
-          deepLink.types !== null ||
-          deepLink.dkimSelectors !== null ||
-          deepLink.dohEndpoint !== null ||
-          snapshots.length === 0))
-    ) {
+    if (!isOffline && (hasExplicitDeepLinkTarget || snapshots.length === 0)) {
       void executeAnalysis(domainInput, selectedTypes, {
         modeOverride: initialBootState.analysisMode,
         dkimSelectorsOverride: initialBootState.customDkimSelectors,
@@ -1534,6 +1594,18 @@ export function App() {
     snapshots.length,
     untrustedDohPending,
   ]);
+
+  const handleUpdateSnapshotMeta = useCallback(
+    (id: string, patch: { pinned?: boolean; note?: string; tags?: string[] }) => {
+      const next = updateSnapshotMeta(id, patch);
+      setSnapshots(next);
+      setActiveSnapshot((cur) => {
+        if (!cur || cur.id !== id) return cur;
+        return next.find((s) => s.id === id) ?? cur;
+      });
+    },
+    []
+  );
 
   const selectHistorySnapshot = useCallback((snap: AnalysisSnapshot) => {
     const snapMode: AnalysisMode = snap.mode ?? 'dnssec';
@@ -2171,6 +2243,213 @@ export function App() {
       setProgress(null);
     }
   }, []);
+
+  const handleDroppedDnsFile = useCallback(
+    async (file: File) => {
+      try {
+        const buf =
+          typeof file.arrayBuffer === 'function'
+            ? await file.arrayBuffer()
+            : await new Response(file).arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const classified = classifyDroppedDnsArtifact(file.name, bytes);
+
+        if (classified.kind === 'frozen-gzip') {
+          await handleImportFrozenGzip(classified.bytes, classified.filename);
+          setOmniboxNotice(`Imported frozen snapshot bundle ${classified.filename}`);
+          return;
+        }
+
+        if (classified.kind === 'portfolio-json') {
+          if (classified.embeddedSnapshotsJson) {
+            const nextSnaps = importSnapshotsFromJson(classified.embeddedSnapshotsJson);
+            setSnapshots(nextSnaps);
+          }
+          setExamplesOpen(false);
+          setAutocompleteOpen(false);
+          setActiveSuggestionIdx(-1);
+          setError(null);
+          setPortfolioDomainsText(classified.domains.join('\n'));
+          setOmniboxNotice(classified.summaryLabel);
+          setActiveTab('portfolio');
+          return;
+        }
+
+        if (classified.kind === 'snapshot-json') {
+          const nextSnaps = importSnapshotsFromJson(classified.jsonText);
+          setSnapshots(nextSnaps);
+          let targetSnap: AnalysisSnapshot | undefined;
+          try {
+            const parsedIncoming = JSON.parse(classified.jsonText) as Array<{ id?: string }>;
+            const firstId = parsedIncoming[0]?.id;
+            if (firstId) {
+              targetSnap = nextSnaps.find((s) => s.id === firstId);
+            }
+          } catch {
+            // fallback to latest snapshot
+          }
+          const toOpen = targetSnap ?? nextSnaps[0];
+          if (toOpen) {
+            selectHistorySnapshot(toOpen);
+          }
+          setError(null);
+          setOmniboxNotice(classified.summaryLabel);
+          return;
+        }
+
+        if (classified.kind === 'email-headers') {
+          setExamplesOpen(false);
+          setAutocompleteOpen(false);
+          setActiveSuggestionIdx(-1);
+          setError(null);
+          setDomainInput(classified.targetDomain);
+          setAnalysisMode('mail');
+          if (classified.dkimSelectors.length > 0) {
+            setCustomDkimSelectors(classified.dkimSelectors);
+          }
+          setOmniboxNotice(classified.summaryLabel);
+          setExternalRawEmail((prev) => ({
+            payload: classified.rawEmail,
+            seq: (prev?.seq ?? 0) + 1,
+          }));
+          if (!isOffline && !untrustedDohPending) {
+            void executeAnalysis(classified.targetDomain, selectedTypes, {
+              modeOverride: 'mail',
+              dkimSelectorsOverride:
+                classified.dkimSelectors.length > 0
+                  ? classified.dkimSelectors
+                  : customDkimSelectors,
+              pushHistory: true,
+            });
+          } else {
+            setActiveTab('mail');
+          }
+          return;
+        }
+
+        if (classified.kind === 'zonefile') {
+          setExamplesOpen(false);
+          setAutocompleteOpen(false);
+          setActiveSuggestionIdx(-1);
+          setError(null);
+          setDomainInput(classified.apexDomain);
+          setAnalysisMode('dnssec');
+          setSelectedTypes(classified.rrTypes);
+          if (classified.rrTypes.some((t) => !(PRIMARY_TYPES as readonly string[]).includes(t))) {
+            setShowExtraTypes(true);
+          }
+          setOmniboxNotice(classified.summaryLabel);
+          if (!isOffline && !untrustedDohPending) {
+            void executeAnalysis(classified.apexDomain, classified.rrTypes, {
+              modeOverride: 'dnssec',
+              pushHistory: true,
+            });
+          }
+          return;
+        }
+
+        if (classified.kind === 'wire-packet') {
+          openParsedWirePacket({
+            ...classified.wireParsed,
+            summaryLabel: classified.summaryLabel,
+          });
+          return;
+        }
+
+        setError(classified.reason);
+      } catch (err) {
+        setError(
+          `Failed to read dropped file "${file.name}": ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    },
+    [
+      customDkimSelectors,
+      executeAnalysis,
+      handleImportFrozenGzip,
+      isOffline,
+      openParsedWirePacket,
+      selectHistorySnapshot,
+      selectedTypes,
+      untrustedDohPending,
+    ]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const hasDraggedFiles = (dt: DataTransfer | null | undefined): boolean => {
+      if (!dt) return false;
+      if (dt.types && Array.from(dt.types).includes('Files')) return true;
+      if (dt.files && dt.files.length > 0) return true;
+      return false;
+    };
+
+    const onWindowDragEnter = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      fileDragDepthRef.current += 1;
+      setGlobalFileDragActive(true);
+    };
+
+    const onWindowDragOver = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        try {
+          e.dataTransfer.dropEffect = 'copy';
+        } catch {
+          // ignore read-only synthetic DataTransfer in JSDOM
+        }
+      }
+      setGlobalFileDragActive(true);
+    };
+
+    const onWindowDragLeave = (e: DragEvent) => {
+      if (fileDragDepthRef.current <= 0) return;
+      fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+      if (fileDragDepthRef.current === 0 || e.relatedTarget === null) {
+        fileDragDepthRef.current = 0;
+        setGlobalFileDragActive(false);
+      }
+    };
+
+    const onWindowDrop = (e: DragEvent) => {
+      const hadActiveOverlay = fileDragDepthRef.current > 0;
+      fileDragDepthRef.current = 0;
+      setGlobalFileDragActive(false);
+      if (e.defaultPrevented) return;
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) {
+        if (hadActiveOverlay) e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      void handleDroppedDnsFile(file);
+    };
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && fileDragDepthRef.current > 0) {
+        fileDragDepthRef.current = 0;
+        setGlobalFileDragActive(false);
+      }
+    };
+
+    window.addEventListener('dragenter', onWindowDragEnter);
+    window.addEventListener('dragover', onWindowDragOver);
+    window.addEventListener('dragleave', onWindowDragLeave);
+    window.addEventListener('drop', onWindowDrop);
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => {
+      window.removeEventListener('dragenter', onWindowDragEnter);
+      window.removeEventListener('dragover', onWindowDragOver);
+      window.removeEventListener('dragleave', onWindowDragLeave);
+      window.removeEventListener('drop', onWindowDrop);
+      window.removeEventListener('keydown', onWindowKeyDown);
+    };
+  }, [handleDroppedDnsFile]);
 
   const toggleQueryType = (t: string) => {
     setSelectedTypes((prev) => {
@@ -3850,13 +4129,8 @@ export function App() {
                   }
                   void executeAnalysis(dom, types, { modeOverride: nextMode, pushHistory: true });
                 }}
-                onTogglePin={(id, pinned) => {
-                  const next = updateSnapshotMeta(id, { pinned });
-                  setSnapshots(next);
-                  if (activeSnapshot.id === id) {
-                    setActiveSnapshot({ ...activeSnapshot, pinned });
-                  }
-                }}
+                onTogglePin={(id, pinned) => handleUpdateSnapshotMeta(id, { pinned })}
+                onUpdateMeta={handleUpdateSnapshotMeta}
                 onDelete={(id) => {
                   const next = deleteSnapshot(id);
                   setSnapshots(next);
@@ -3976,7 +4250,8 @@ export function App() {
               }
               void executeAnalysis(dom, types, { modeOverride: nextMode, pushHistory: true });
             }}
-            onTogglePin={(id, pinned) => setSnapshots(updateSnapshotMeta(id, { pinned }))}
+            onTogglePin={(id, pinned) => handleUpdateSnapshotMeta(id, { pinned })}
+            onUpdateMeta={handleUpdateSnapshotMeta}
             onDelete={(id) => setSnapshots(deleteSnapshot(id))}
             onClearUnpinned={() => setSnapshots(clearUnpinnedSnapshots())}
             onImportJson={(txt) => {
@@ -4111,6 +4386,60 @@ export function App() {
         onSaveSettings={(next) => void handleUpdateSettings(next)}
         onReverifyAtTime={(ts) => void handleReverifyAtTime(ts)}
       />
+
+      {globalFileDragActive && (
+        <div
+          data-testid="global-file-drop-overlay"
+          role="region"
+          aria-label="Drop DNS artifact file to analyze"
+          onDragOver={(e) => {
+            e.preventDefault();
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            fileDragDepthRef.current = 0;
+            setGlobalFileDragActive(false);
+            const file = e.dataTransfer?.files?.[0];
+            if (file) {
+              void handleDroppedDnsFile(file);
+            }
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-6"
+        >
+          <div className="max-w-xl w-full rounded-2xl border-2 border-dashed border-cyan-400 bg-slate-900/95 p-8 text-center shadow-2xl shadow-cyan-500/15 space-y-4">
+            <div className="mx-auto w-14 h-14 rounded-2xl bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-cyan-400">
+              <Upload className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-bold text-slate-100">
+                Drop DNS Artifact Anywhere to Analyze
+              </h2>
+              <p className="text-xs text-slate-400">
+                DigDeep inspects and routes your file 100% locally in the browser — nothing is
+                uploaded to a server.
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-center gap-2 pt-1">
+              <span className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+                .digdeep.gz Frozen Snapshot
+              </span>
+              <span className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+                .json Snapshot / Portfolio
+              </span>
+              <span className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+                .eml Email Headers (DKIM/ARC)
+              </span>
+              <span className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+                .zone RFC 1035 BIND Zonefile
+              </span>
+              <span className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+                .hex / Binary DNS Wire Packet
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

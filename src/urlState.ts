@@ -3,6 +3,8 @@ import {
   DOH_SERVER_PRESETS,
   normalizeDohEndpoint,
 } from './dns/constants';
+import { parseEmailDaneInput } from './dns/emailDane';
+import { parseReverseIpInput } from './dns/ipUtils';
 import type { AnalysisMode } from './dns/types';
 
 export type ActiveTab =
@@ -55,6 +57,7 @@ export interface ParsedDeepLink {
   focus: string | null;
   showSoaAndNs: boolean | null;
   showStandbyKeys: boolean | null;
+  viaShareTarget?: boolean;
 }
 
 function isPrivateOrLocalHost(hostname: string): boolean {
@@ -144,6 +147,162 @@ export function resolveDohParam(
   }
 }
 
+const SHARE_HOSTNAME_TOKEN_RE =
+  /^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})\.?$/i;
+
+function trimTrailingSharePunctuation(rawUrl: string): string {
+  let out = rawUrl.trim();
+  while (out.length > 0) {
+    const last = out[out.length - 1]!;
+    if (last === ']' && out.includes('[')) {
+      break;
+    }
+    if (/[.,;:!?)>'"]/.test(last)) {
+      out = out.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+function isSharedDigDeepLinkUrl(u: URL): boolean {
+  const sharedName = u.searchParams.get('name')?.trim();
+  if (!sharedName) return false;
+  const hostLow = u.hostname.toLowerCase();
+  if (hostLow.includes('digdeep')) return true;
+  return (
+    u.searchParams.has('mode') ||
+    u.searchParams.has('types') ||
+    u.searchParams.has('dkim') ||
+    u.searchParams.has('doh') ||
+    u.searchParams.has('tab') ||
+    u.searchParams.has('focus') ||
+    u.searchParams.has('soa') ||
+    u.searchParams.has('standby')
+  );
+}
+
+export interface ExtractedShareTargetResult {
+  targetName: string | null;
+  unwrappedDigDeepSearch: string | null;
+}
+
+/**
+ * Extracts a canonical DNS hostname, IPv4/IPv6 address, email address, or wrapped DigDeep deep-link
+ * query string from PWA Web Share Target (`?url=...&text=...&title=...`) parameters.
+ */
+export function extractSharedTargetFromParams(
+  params: URLSearchParams
+): ExtractedShareTargetResult {
+  const candidates = [
+    params.get('url'),
+    params.get('share_url'),
+    params.get('text'),
+    params.get('share_text'),
+    params.get('title'),
+    params.get('share_title'),
+  ]
+    .map((v) => v?.trim() ?? '')
+    .filter((v) => v.length > 0);
+
+  if (candidates.length === 0) {
+    return { targetName: null, unwrappedDigDeepSearch: null };
+  }
+
+  // Pass 1: Extract explicit URLs (https://..., http://..., mailto:...) across url -> text -> title
+  for (const candidate of candidates) {
+    const mailtoMatch = /\bmailto:([^\s?&#<>"')]+)/i.exec(candidate);
+    if (mailtoMatch?.[1]) {
+      try {
+        const decodedMail = decodeURIComponent(mailtoMatch[1]);
+        const emailParsed = parseEmailDaneInput(decodedMail);
+        if (emailParsed) {
+          return { targetName: emailParsed.canonicalInput, unwrappedDigDeepSearch: null };
+        }
+      } catch {
+        // ignore malformed percent encoding
+      }
+    }
+
+    const urlMatches = candidate.match(/[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi) ?? [];
+    for (const rawMatch of urlMatches) {
+      const cleanedUrl = trimTrailingSharePunctuation(rawMatch);
+      try {
+        const u = new URL(cleanedUrl);
+        if (isSharedDigDeepLinkUrl(u)) {
+          return { targetName: null, unwrappedDigDeepSearch: u.search };
+        }
+        const host = u.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+        if (host) {
+          const ipCheck = parseReverseIpInput(host);
+          if (ipCheck?.wasRawIpInput) {
+            return { targetName: ipCheck.ip, unwrappedDigDeepSearch: null };
+          }
+          if (host === '.' || host.includes('.')) {
+            return { targetName: host.toLowerCase(), unwrappedDigDeepSearch: null };
+          }
+        }
+      } catch {
+        // continue scanning
+      }
+    }
+  }
+
+  // Pass 2: Check email addresses, whole-string IP/domain tokens, and embedded hostnames/IPs
+  for (const candidate of candidates) {
+    const emailMatches =
+      candidate.match(/[a-z0-9._%+-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}/gi) ??
+      [];
+    for (const rawEmail of emailMatches) {
+      const emailParsed = parseEmailDaneInput(rawEmail);
+      if (emailParsed) {
+        return { targetName: emailParsed.canonicalInput, unwrappedDigDeepSearch: null };
+      }
+    }
+
+    const singleStripped = candidate.replace(/^[<("']+|[>)".,;:!?']+$/g, '').trim();
+    if (singleStripped && !/\s/.test(singleStripped)) {
+      const ipParsed = parseReverseIpInput(singleStripped);
+      if (ipParsed) {
+        return {
+          targetName: ipParsed.wasRawIpInput ? ipParsed.ip : ipParsed.displayArpa,
+          unwrappedDigDeepSearch: null,
+        };
+      }
+      // Handle host:port when not an IPv6 literal
+      const hostPortMatch = /^([a-z0-9._-]+):\d{1,5}$/i.exec(singleStripped);
+      const bareHost = (hostPortMatch?.[1] ?? singleStripped).replace(/\.+$/, '');
+      if (bareHost === '.' || SHARE_HOSTNAME_TOKEN_RE.test(bareHost)) {
+        return { targetName: bareHost.toLowerCase(), unwrappedDigDeepSearch: null };
+      }
+    }
+
+    // Scan whitespace-delimited tokens in shared prose for hostnames or IPv4/IPv6 literals
+    const proseTokens = candidate.split(/\s+/);
+    for (const rawTok of proseTokens) {
+      const cleanTok = rawTok.replace(/^[<("']+|[>)".,;:!?']+$/g, '');
+      if (!cleanTok) continue;
+      const ipTok = parseReverseIpInput(cleanTok);
+      if (ipTok) {
+        return {
+          targetName: ipTok.wasRawIpInput ? ipTok.ip : ipTok.displayArpa,
+          unwrappedDigDeepSearch: null,
+        };
+      }
+      const noPortTok = (/^([a-z0-9._-]+):\d{1,5}$/i.exec(cleanTok)?.[1] ?? cleanTok).replace(
+        /\.+$/,
+        ''
+      );
+      if (SHARE_HOSTNAME_TOKEN_RE.test(noPortTok)) {
+        return { targetName: noPortTok.toLowerCase(), unwrappedDigDeepSearch: null };
+      }
+    }
+  }
+
+  return { targetName: null, unwrappedDigDeepSearch: null };
+}
+
 export function parseDeepLinkParams(
   search: string,
   savedCustomEndpoints: string[] = []
@@ -151,7 +310,23 @@ export function parseDeepLinkParams(
   const params = new URLSearchParams(search);
 
   const rawName = params.get('name');
-  const name = rawName !== null && rawName.trim().length > 0 ? rawName.trim() : null;
+  let name = rawName !== null && rawName.trim().length > 0 ? rawName.trim() : null;
+  let viaShareTarget = false;
+
+  if (name === null) {
+    const shared = extractSharedTargetFromParams(params);
+    if (shared.unwrappedDigDeepSearch) {
+      const unwrapped = parseDeepLinkParams(shared.unwrappedDigDeepSearch, savedCustomEndpoints);
+      return {
+        ...unwrapped,
+        viaShareTarget: true,
+      };
+    }
+    if (shared.targetName !== null) {
+      name = shared.targetName;
+      viaShareTarget = true;
+    }
+  }
 
   const rawMode = params.get('mode')?.trim().toLowerCase() ?? null;
   let mode: AnalysisMode | null =
@@ -250,6 +425,7 @@ export function parseDeepLinkParams(
     focus,
     showSoaAndNs,
     showStandbyKeys,
+    ...(viaShareTarget ? { viaShareTarget: true } : {}),
   };
 }
 

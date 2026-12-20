@@ -86,6 +86,7 @@ interface FrozenEnvelopeHeader {
   va: number;
   dur: number;
   note?: string;
+  tags?: string[];
   ta?: TrustAnchor[];
   sts?: MtaStsPolicyFetchResult;
   ct?: CtLogFetchResult;
@@ -377,6 +378,7 @@ export async function encodeFrozenSnapshotBytes(
     va: snapshot.validatedAt,
     dur: snapshot.durationMs,
     ...(snapshot.note ? { note: snapshot.note } : {}),
+    ...(snapshot.tags && snapshot.tags.length > 0 ? { tags: [...snapshot.tags] } : {}),
     ...(!areDefaultTrustAnchors(snapshot.trustAnchorsUsed)
       ? { ta: snapshot.trustAnchorsUsed }
       : {}),
@@ -603,6 +605,10 @@ export async function decodeFrozenSnapshotBytes(
     }
   }
 
+  const cleanTags = Array.isArray(header.tags)
+    ? header.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : [];
+
   return {
     ...reconstructed,
     displayDomain: displayFqdn(reconstructed.targetName),
@@ -610,6 +616,7 @@ export async function decodeFrozenSnapshotBytes(
     ...(extraWeb ? { webAnalysis: extraWeb } : {}),
     findings: extraFindings,
     ...(header.note ? { note: header.note } : {}),
+    ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
   };
 }
 

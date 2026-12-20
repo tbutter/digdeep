@@ -53,10 +53,11 @@ import {
   parseDeepLinkParams,
 } from '../../urlState';
 import { evaluateSnapshotFromLogs, runDnsvizAnalysis } from '../analyzer';
+import { buildCommandPaletteItems, filterCommandPaletteItems } from '../commandPalette';
 import { evaluateConsensusFromSnapshotData, runConsensusAnalysis } from '../consensusAnalyzer';
 import { CONSENSUS_DOH_RESOLVERS, RR_TYPES } from '../constants';
-import { base64ToBytes, bytesToBase64, hexToBytes } from '../encoding';
-import { buildFrozenPermalink } from '../frozenPermalink';
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from '../encoding';
+import { buildFrozenPermalink, encodeFrozenSnapshotBytes } from '../frozenPermalink';
 import { runMailAnalysis } from '../mailAnalyzer';
 import {
   computePortfolioAsnConcentration,
@@ -272,12 +273,24 @@ describe('UI Component Rendering on Real 1.1.1.1 Snapshots', () => {
       scope: string;
       display: string;
       icons: Array<{ src: string; sizes: string; type: string; purpose: string }>;
+      share_target?: {
+        action: string;
+        method: string;
+        params: { title?: string; text?: string; url?: string };
+      };
     };
     expect(manifest.short_name).toBe('DigDeep');
     expect(manifest.display).toBe('standalone');
     expect(manifest.start_url).toBe('./');
     expect(manifest.scope).toBe('./');
     expect(manifest.icons.length).toBeGreaterThanOrEqual(4);
+    expect(manifest.share_target?.action).toBe('./');
+    expect(manifest.share_target?.method).toBe('GET');
+    expect(manifest.share_target?.params).toEqual({
+      title: 'title',
+      text: 'text',
+      url: 'url',
+    });
 
     for (const icon of manifest.icons) {
       const rel = icon.src.replace(/^\.\//, '');
@@ -304,7 +317,7 @@ describe('UI Component Rendering on Real 1.1.1.1 Snapshots', () => {
     expect(indexCss).toContain('env(safe-area-inset-bottom');
 
     const swCode = fs.readFileSync(new URL('../../../public/sw.js', import.meta.url), 'utf8') as string;
-    expect(swCode).toContain('digdeep-shell-v47');
+    expect(swCode).toContain('digdeep-shell-v48');
     expect(swCode).toContain('application/dns-message');
 
     // Verify App renders offline badge, clear button, and synchronized PSL overlay when navigator.onLine is false
@@ -5662,6 +5675,300 @@ describe('UI Component Rendering on Real 1.1.1.1 Snapshots', () => {
       expect(evaluated.findings.some((f) => f.code === 'EDNS_PADDING_NON_ZERO')).toBe(true);
       expect(evaluated.findings.some((f) => f.code === 'EDNS_COOKIE_MALFORMED')).toBe(true);
     }
+  );
+
+  it(
+    'supports HistoryPanel incident tag filtering & inline tag/note editing, CommandPalette #tag search, and App global file drag-and-drop routing (#69)',
+    async () => {
+      const snapCutover: AnalysisSnapshot = {
+        ...ipv6FixtureForMobileTest(),
+        id: 'snap-tag-cutover-69',
+        targetName: 'cutover.example.org.',
+        displayDomain: 'cutover.example.org',
+        capturedAt: 1700000090000,
+        tags: ['cutover-nov', 'inc-482'],
+        note: 'Pre-cutover baseline before KSK rollover',
+      };
+      const snapUntagged: AnalysisSnapshot = {
+        ...ipv6FixtureForMobileTest(),
+        id: 'snap-untagged-69',
+        targetName: 'steady.example.org.',
+        displayDomain: 'steady.example.org',
+        capturedAt: 1700000080000,
+      };
+
+      // 1. Command Palette indexes tagged snapshots by #tag even beyond top 40 recent untagged entries
+      const fillerSnapshots: AnalysisSnapshot[] = Array.from({ length: 45 }, (_, idx) => ({
+        ...ipv6FixtureForMobileTest(),
+        id: `snap-filler-${idx}`,
+        targetName: `filler-${idx}.example.net.`,
+        displayDomain: `filler-${idx}.example.net`,
+        capturedAt: 1700001000000 - idx * 1000,
+      }));
+      const paletteItems = buildCommandPaletteItems({
+        activeSnapshot: fillerSnapshots[0]!,
+        snapshots: [...fillerSnapshots, snapCutover],
+        activeTab: 'graph',
+        analysisMode: 'dnssec',
+        domainInput: 'filler-0.example.net',
+        settings: DEFAULT_USER_SETTINGS,
+        theme: 'dark',
+        isOffline: false,
+        isViewingFrozenSnapshot: false,
+      });
+      const tagMatches = filterCommandPaletteItems(paletteItems, '#inc-482');
+      expect(tagMatches.some((item) => item.id === `history-snap-${snapCutover.id}`)).toBe(true);
+      expect(
+        tagMatches.find((item) => item.id === `history-snap-${snapCutover.id}`)?.subtitle
+      ).toContain('#cutover-nov #inc-482');
+
+      // 2. Interactive JSDOM verification for HistoryPanel tags/notes and App global dropzone router
+      const { JSDOM } = (await import('jsdom' as string)) as {
+        JSDOM: new (markup?: string, opts?: { url?: string }) => {
+          window: Window & typeof globalThis;
+        };
+      };
+      const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+        url: 'https://digdeep.test/',
+      });
+      const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+      const prevOnline = Object.getOwnPropertyDescriptor(globalThis.navigator, 'onLine');
+
+      Object.defineProperty(globalThis, 'window', {
+        value: dom.window,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, 'document', {
+        value: dom.window.document,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis.navigator, 'onLine', {
+        value: false,
+        configurable: true,
+      });
+      (dom.window as unknown as { matchMedia: () => { matches: boolean; addEventListener: () => void; removeEventListener: () => void } }).matchMedia =
+        () => ({
+          matches: false,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        });
+      (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+        true;
+
+      mem.clear();
+      saveSnapshot(snapUntagged);
+      saveSnapshot(snapCutover);
+
+      try {
+        const { act } = await import('react');
+        const { createRoot } = await import('react-dom/client');
+        const container = dom.window.document.getElementById('root')!;
+        const root = createRoot(container);
+
+        const metaUpdates: Array<{
+          id: string;
+          patch: { pinned?: boolean; note?: string; tags?: string[] };
+        }> = [];
+
+        await act(async () => {
+          root.render(
+            <HistoryPanel
+              snapshots={[snapCutover, snapUntagged]}
+              activeSnapshotId={snapCutover.id}
+              onSelectSnapshot={() => {}}
+              onReprobe={() => {}}
+              onTogglePin={() => {}}
+              onUpdateMeta={(id, patch) => metaUpdates.push({ id, patch })}
+              onDelete={() => {}}
+              onClearUnpinned={() => {}}
+              onImportJson={() => {}}
+            />
+          );
+        });
+
+        // Tag filter bar renders #cutover-nov and #inc-482 pills and filters snapshot cards on click
+        expect(container.querySelector('[data-testid="history-tag-filter-bar"]')).not.toBeNull();
+        expect(container.querySelectorAll('[data-testid="history-snapshot-card"]').length).toBe(2);
+        expect(container.querySelector('[data-testid="history-card-note"]')?.textContent).toBe(
+          'Pre-cutover baseline before KSK rollover'
+        );
+
+        const incPill = container.querySelector(
+          '[data-testid="history-tag-filter-pill"][data-tag="inc-482"]'
+        ) as HTMLButtonElement;
+        expect(incPill).toBeTruthy();
+
+        await act(async () => {
+          incPill.click();
+        });
+        expect(container.querySelectorAll('[data-testid="history-snapshot-card"]').length).toBe(1);
+
+        // Clear tag filter -> both cards visible again
+        const clearTagBtn = container.querySelector(
+          '[data-testid="history-tag-filter-clear"]'
+        ) as HTMLButtonElement;
+        await act(async () => {
+          clearTagBtn.click();
+        });
+        expect(container.querySelectorAll('[data-testid="history-snapshot-card"]').length).toBe(2);
+
+        // Open inline Tag & Note editor on the untagged snapshot card and save new tag + note
+        const editButtons = container.querySelectorAll('[data-testid="history-edit-meta-btn"]');
+        const secondEditBtn = editButtons[1] as HTMLButtonElement;
+        await act(async () => {
+          secondEditBtn.click();
+        });
+
+        const tagInput = container.querySelector(
+          '[data-testid="history-tag-input"]'
+        ) as HTMLInputElement;
+        const noteInput = container.querySelector(
+          '[data-testid="history-note-input"]'
+        ) as HTMLInputElement;
+        const saveMetaBtn = container.querySelector(
+          '[data-testid="history-meta-save-btn"]'
+        ) as HTMLButtonElement;
+        expect(tagInput).toBeTruthy();
+        expect(noteInput).toBeTruthy();
+
+        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+          dom.window.HTMLInputElement.prototype,
+          'value'
+        )!.set!;
+        await act(async () => {
+          nativeInputValueSetter.call(tagInput, '#Rollover-2026, post-check');
+          tagInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+          nativeInputValueSetter.call(noteInput, 'Verified clean SOA serial convergence');
+          noteInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        });
+        await act(async () => {
+          saveMetaBtn.click();
+        });
+
+        expect(metaUpdates).toEqual([
+          {
+            id: 'snap-untagged-69',
+            patch: {
+              tags: ['rollover-2026', 'post-check'],
+              note: 'Verified clean SOA serial convergence',
+            },
+          },
+        ]);
+
+        // 3. Render full <App /> and test global window drag-and-drop overlay + routing
+        await act(async () => {
+          root.render(<App />);
+        });
+
+        expect(container.querySelector('[data-testid="global-file-drop-overlay"]')).toBeNull();
+
+        // Dispatch window dragenter with Files -> shows full-window dropzone overlay
+        const dragEnterEvt = new dom.window.Event('dragenter', {
+          bubbles: true,
+          cancelable: true,
+        }) as unknown as DragEvent;
+        Object.defineProperty(dragEnterEvt, 'dataTransfer', {
+          value: { types: ['Files'], files: [] },
+        });
+        await act(async () => {
+          dom.window.dispatchEvent(dragEnterEvt);
+        });
+        expect(
+          container.querySelector('[data-testid="global-file-drop-overlay"]')
+        ).not.toBeNull();
+
+        // Dispatch window dragleave -> hides overlay
+        const dragLeaveEvt = new dom.window.Event('dragleave', {
+          bubbles: true,
+          cancelable: true,
+        }) as unknown as DragEvent;
+        Object.defineProperty(dragLeaveEvt, 'relatedTarget', { value: null });
+        await act(async () => {
+          dom.window.dispatchEvent(dragLeaveEvt);
+        });
+        expect(container.querySelector('[data-testid="global-file-drop-overlay"]')).toBeNull();
+
+        // Drop a .hex DNS wire packet anywhere on window -> routes to Responses / Offline Wire Dissector
+        const wireBytes = buildDnsQuery('dropped-wire.example.com', RR_TYPES.TXT, { doBit: true });
+        const wireHexFile = new File([bytesToHex(wireBytes)], 'capture.hex', {
+          type: 'text/plain',
+        });
+        const dropWireEvt = new dom.window.Event('drop', {
+          bubbles: true,
+          cancelable: true,
+        }) as unknown as DragEvent;
+        Object.defineProperty(dropWireEvt, 'dataTransfer', {
+          value: { types: ['Files'], files: [wireHexFile] },
+        });
+        await act(async () => {
+          dom.window.dispatchEvent(dropWireEvt);
+          await new Promise((r) => setTimeout(r, 25));
+        });
+        expect(container.textContent).toContain('dropped-wire.example.com');
+        expect(container.textContent).toContain('capture.hex');
+
+        // Drop a Portfolio .json export anywhere on window -> switches to Portfolio View & populates domains
+        const portfolioPayload = JSON.stringify({
+          matrix: [{ domain: 'alpha.example.com' }, { domain: 'beta.example.org' }],
+          snapshots: [],
+        });
+        const portfolioFile = new File([portfolioPayload], 'fleet-portfolio.json', {
+          type: 'application/json',
+        });
+        const dropPortfolioEvt = new dom.window.Event('drop', {
+          bubbles: true,
+          cancelable: true,
+        }) as unknown as DragEvent;
+        Object.defineProperty(dropPortfolioEvt, 'dataTransfer', {
+          value: { types: ['Files'], files: [portfolioFile] },
+        });
+        await act(async () => {
+          dom.window.dispatchEvent(dropPortfolioEvt);
+          await new Promise((r) => setTimeout(r, 25));
+        });
+        expect(container.textContent).toContain('Loaded 2 portfolio domains from fleet-portfolio.json');
+        expect(container.textContent).toContain('alpha.example.com');
+
+        // Drop a frozen .digdeep.gz incident bundle anywhere on window -> decodes & opens snapshot
+        const frozenSnap: AnalysisSnapshot = {
+          ...ipv6FixtureForMobileTest(),
+          id: 'snap-frozen-drop-69',
+          targetName: 'frozen-drop.example.org.',
+          displayDomain: 'frozen-drop.example.org',
+        };
+        const frozenGzBytes = await encodeFrozenSnapshotBytes(frozenSnap);
+        const frozenGzFile = new File([frozenGzBytes as BlobPart], 'incident-bundle.digdeep.gz', {
+          type: 'application/gzip',
+        });
+        const dropFrozenEvt = new dom.window.Event('drop', {
+          bubbles: true,
+          cancelable: true,
+        }) as unknown as DragEvent;
+        Object.defineProperty(dropFrozenEvt, 'dataTransfer', {
+          value: { types: ['Files'], files: [frozenGzFile] },
+        });
+        await act(async () => {
+          dom.window.dispatchEvent(dropFrozenEvt);
+          await new Promise((r) => setTimeout(r, 40));
+        });
+        expect(container.textContent).toContain('frozen-drop.example.org');
+
+        await act(async () => {
+          root.unmount();
+        });
+      } finally {
+        mem.clear();
+        if (prevOnline) Object.defineProperty(globalThis.navigator, 'onLine', prevOnline);
+        if (prevDocument) {
+          Object.defineProperty(globalThis, 'document', prevDocument);
+        } else {
+          delete (globalThis as { document?: unknown }).document;
+        }
+        if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+      }
+    },
+    20000
   );
 });
 

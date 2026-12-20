@@ -1,4 +1,4 @@
-const CACHE_NAME = 'digdeep-shell-v47';
+const CACHE_NAME = 'digdeep-shell-v48';
 const CORE_SHELL = [
   './',
   './index.html',

@@ -1902,6 +1902,8 @@ export interface AnalysisSnapshot {
   emailDane?: EmailDaneAnalysis;
   pinned?: boolean;
   note?: string;
+  /** Custom incident / investigation tags attached to this snapshot (e.g. ["cutover-nov", "inc-482"]) */
+  tags?: string[];
 }
 
 export interface AnalysisProgress {
