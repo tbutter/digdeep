@@ -174,6 +174,36 @@ export function unescapePresentationLabel(label: string, canonicalLower = true):
 }
 
 /**
+ * Recognizes RFC 2317 classless reverse-DNS domain names containing a `<start>/<prefixLen>`
+ * (or `<start>-<end>/<prefixLen>`) CIDR delegation label (e.g. `42.0/26.2.0.192.in-addr.arpa.`
+ * or `42.0/26.rev.customer.example.`) so `/` is preserved inside the DNS label rather than
+ * treated as a URL path separator.
+ */
+export function isRfc2317ClasslessDnsName(candidate: string): boolean {
+  const trimmed = candidate.trim().replace(/\.$/, '');
+  if (!trimmed || !trimmed.includes('/') || /\s/.test(trimmed)) return false;
+  const labels = trimmed.split('.');
+  if (labels.length < 3) return false;
+  const tld = labels[labels.length - 1]!;
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i.test(tld)) return false;
+  let sawRfc2317Label = false;
+  for (let i = 0; i < labels.length - 1; i++) {
+    const label = labels[i]!;
+    if (!label || label.length > 63) return false;
+    if (label.includes('/')) {
+      const m = /^(\d{1,3})(?:-(\d{1,3}))?\/(\d{1,3})$/.exec(label);
+      if (!m) return false;
+      const prefixLen = Number(m[3]);
+      if (prefixLen > 128) return false;
+      sawRfc2317Label = true;
+    } else if (label !== '*' && !/^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/i.test(label)) {
+      return false;
+    }
+  }
+  return sawRfc2317Label;
+}
+
+/**
  * Normalizes a DNS domain name to lowercase FQDN ending with '.' (e.g. '.' or 'cloudflare.com.').
  */
 export function normalizeFqdn(name: string): string {
@@ -194,15 +224,22 @@ export function normalizeFqdn(name: string): string {
       cleaned = cleaned.replace(/^\[|\]$/g, '');
     }
   } else if (!cleaned.includes('\\')) {
-    if (cleaned.startsWith('//')) {
+    const hadLeadingDoubleSlash = cleaned.startsWith('//');
+    if (hadLeadingDoubleSlash) {
       cleaned = cleaned.slice(2);
     }
-    if (/[/?#]/.test(cleaned)) {
-      cleaned = cleaned.split(/[/?#]/)[0];
+    if (/[?#]/.test(cleaned)) {
+      cleaned = cleaned.split(/[?#]/)[0]!;
+    }
+    if (
+      cleaned.includes('/') &&
+      (hadLeadingDoubleSlash || !isRfc2317ClasslessDnsName(cleaned))
+    ) {
+      cleaned = cleaned.split('/')[0]!;
     }
     const hostPort = /^([^:]+):(\d{1,5})$/.exec(cleaned);
     if (hostPort) {
-      cleaned = hostPort[1];
+      cleaned = hostPort[1]!;
     }
     cleaned = cleaned.replace(/^\[|\]$/g, '');
   }

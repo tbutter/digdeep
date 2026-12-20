@@ -74,6 +74,7 @@ export const QUERYABLE_RR_TYPES = [
   'A',
   'AAAA',
   'CNAME',
+  'DNAME',
   'MX',
   'TXT',
   'NS',

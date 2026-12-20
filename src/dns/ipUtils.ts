@@ -24,6 +24,10 @@ export interface ParsedReverseIpTarget {
   specialRangeNote?: string;
   cymruOriginQname?: string;
   wasRawIpInput: boolean;
+  /** True when the input was an RFC 2317 classless in-addr.arpa host FQDN (e.g. `42.0/26.2.0.192.in-addr.arpa.`) */
+  isRfc2317ArpaName?: boolean;
+  /** RFC 2317 classless subnet container label (e.g. `"0/26"` or `"0-63"`) when present */
+  rfc2317SubnetLabel?: string;
 }
 
 export interface CymruOriginEntry {
@@ -261,16 +265,43 @@ export function ipToReverseArpa(rawIp: string): string | null {
  * Converts a reverse DNS `.in-addr.arpa.` or `.ip6.arpa.` FQDN back into a canonical IPv4 or IPv6 address.
  * Returns `null` if `qname` is not a full host-level reverse `.arpa.` name.
  */
-export function reverseArpaToIp(qname: string): { ip: string; family: 4 | 6 } | null {
+export function reverseArpaToIp(qname: string): {
+  ip: string;
+  family: 4 | 6;
+  isRfc2317ArpaName?: boolean;
+  rfc2317SubnetLabel?: string;
+} | null {
   const norm = normalizeFqdn(qname);
   if (norm.endsWith('.in-addr.arpa.')) {
     const prefix = norm.slice(0, -'.in-addr.arpa.'.length);
     const labels = prefix.split('.');
-    if (labels.length !== 4) return null;
-    const reversed = [...labels].reverse().join('.');
-    const octets = parseIpv4Octets(reversed);
-    if (!octets) return null;
-    return { ip: octets.join('.'), family: 4 };
+    if (labels.length === 4) {
+      const reversed = [...labels].reverse().join('.');
+      const octets = parseIpv4Octets(reversed);
+      if (!octets) return null;
+      return { ip: octets.join('.'), family: 4 };
+    }
+    // RFC 2317 classless IN-ADDR.ARPA host name: `<host>.<subnet-label>.<c>.<b>.<a>.in-addr.arpa.`
+    // e.g. `42.0/26.2.0.192.in-addr.arpa.` or `42.0-63.2.0.192.in-addr.arpa.`
+    if (labels.length === 5) {
+      const [hostLabel, subnetLabel, cLabel, bLabel, aLabel] = labels;
+      const isRfc2317Container =
+        /^\d{1,3}[/\-_]\d{1,3}$/.test(subnetLabel) ||
+        /^[a-z][a-z0-9/\-_]{0,30}$/i.test(subnetLabel);
+      if (isRfc2317Container) {
+        const candidateIp = `${aLabel}.${bLabel}.${cLabel}.${hostLabel}`;
+        const octets = parseIpv4Octets(candidateIp);
+        if (octets) {
+          return {
+            ip: octets.join('.'),
+            family: 4,
+            isRfc2317ArpaName: true,
+            rfc2317SubnetLabel: subnetLabel,
+          };
+        }
+      }
+    }
+    return null;
   }
 
   if (norm.endsWith('.ip6.arpa.')) {
@@ -397,7 +428,7 @@ export function parseReverseIpInput(raw: string): ParsedReverseIpTarget | null {
     };
   }
 
-  // 3. Check existing reverse .in-addr.arpa or .ip6.arpa FQDN
+  // 3. Check existing reverse .in-addr.arpa or .ip6.arpa FQDN (including RFC 2317 classless names)
   const fromArpa = reverseArpaToIp(trimmed);
   if (fromArpa) {
     const arpaFqdn = normalizeFqdn(trimmed);
@@ -411,6 +442,8 @@ export function parseReverseIpInput(raw: string): ParsedReverseIpTarget | null {
       specialRangeNote: cls.note,
       cymruOriginQname: cls.isPublic ? ipToCymruOriginQname(fromArpa.ip) ?? undefined : undefined,
       wasRawIpInput: false,
+      ...(fromArpa.isRfc2317ArpaName ? { isRfc2317ArpaName: true } : {}),
+      ...(fromArpa.rfc2317SubnetLabel ? { rfc2317SubnetLabel: fromArpa.rfc2317SubnetLabel } : {}),
     };
   }
 

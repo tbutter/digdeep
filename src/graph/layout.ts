@@ -1,10 +1,11 @@
 import { RR_TYPES, formatAlgorithm, formatDigestType } from '../dns/constants';
-import { displayFqdn } from '../dns/encoding';
+import { displayFqdn, isSubdomainOrEqual } from '../dns/encoding';
 import type {
   AnalysisSnapshot,
   AnalyzedDnskey,
   AnalyzedRrset,
   CnameEdge,
+  DnameEdge,
   DsVerification,
   NegativeNode,
   NegativeProofVerification,
@@ -48,7 +49,14 @@ export interface GraphNode {
   delegationProof?: NegativeProofVerification;
 }
 
-export type GraphEdgeKind = 'rrsig' | 'rrsig-self' | 'ds' | 'insecure-delegation' | 'cname' | 'nsec-proof';
+export type GraphEdgeKind =
+  | 'rrsig'
+  | 'rrsig-self'
+  | 'ds'
+  | 'insecure-delegation'
+  | 'cname'
+  | 'dname'
+  | 'nsec-proof';
 
 export interface GraphEdge {
   id: string;
@@ -65,6 +73,7 @@ export interface GraphEdge {
   rrsigVerification?: RrsigVerification;
   dsVerification?: DsVerification;
   cnameEdge?: CnameEdge;
+  dnameEdge?: DnameEdge;
   proof?: NegativeProofVerification;
 }
 
@@ -246,10 +255,34 @@ export function buildChainGraph(
       rows.push({ height: KEY_H, nodes: zskKeys.map(makeDnskeyNode) });
     }
 
-    if (dataRrsets.length > 0) {
+    const dnameRrsets = dataRrsets.filter((r) => r.type === RR_TYPES.DNAME);
+    const nonDnameDataRrsets = dataRrsets.filter((r) => r.type !== RR_TYPES.DNAME);
+
+    if (dnameRrsets.length > 0) {
       rows.push({
         height: RR_H,
-        nodes: dataRrsets.map((rr) => ({
+        nodes: dnameRrsets.map((rr) => ({
+          id: rr.id,
+          kind: 'rrset',
+          zone: zone.zoneName,
+          x: 0,
+          y: 0,
+          width: NODE_W,
+          height: RR_H,
+          title: `*.${displayFqdn(rr.name)}`,
+          subtitle: `→ *.${displayFqdn(rr.records[0]?.rdataText ?? '.')}`,
+          meta: `RFC 6672 Subtree · TTL ${rr.ttl}s`,
+          badge: 'DNAME',
+          status: rr.status,
+          rrset: rr,
+        })),
+      });
+    }
+
+    if (nonDnameDataRrsets.length > 0) {
+      rows.push({
+        height: RR_H,
+        nodes: nonDnameDataRrsets.map((rr) => ({
           id: rr.id,
           kind: 'rrset',
           zone: zone.zoneName,
@@ -259,9 +292,12 @@ export function buildChainGraph(
           height: RR_H,
           title: `${displayFqdn(rr.name)}`,
           subtitle: summarizeRrsetPreview(rr),
-          meta: `TTL ${rr.ttl}s · ${rr.records.length} RR${rr.records.length === 1 ? '' : 's'}`,
-          badge: rr.typeName,
+          meta: rr.synthesizedFromDname
+            ? `RFC 6672 DNAME synth · TTL ${rr.ttl}s`
+            : `TTL ${rr.ttl}s · ${rr.records.length} RR${rr.records.length === 1 ? '' : 's'}`,
+          badge: rr.synthesizedFromDname ? 'CNAME·SYNTH' : rr.typeName,
           status: rr.status,
+          dashed: Boolean(rr.synthesizedFromDname),
           rrset: rr,
         })),
       });
@@ -642,6 +678,7 @@ export function buildChainGraph(
 
     // 3d. NSEC / NSEC3 -> NegativeNode proof edges
     for (const neg of z.negativeNodes) {
+      if (neg.kind === 'YXDOMAIN') continue;
       const negGraphNode = nodeById.get(neg.id);
       if (!negGraphNode) continue;
       for (const covId of neg.coveringRrsetIds) {
@@ -665,8 +702,9 @@ export function buildChainGraph(
     }
   }
 
-  // 3e. CNAME alias edges (within same zone OR across sibling zone branches!)
+  // 3e. CNAME alias edges & RFC 6672 DNAME subtree synthesis/redirection edges
   for (const ce of snapshot.cnameEdges) {
+    if (ce.isDnameDirect) continue;
     const fromNode = nodeById.get(ce.fromRrsetId);
     const toNode =
       (ce.toRrsetId ? nodeById.get(ce.toRrsetId) : undefined) ??
@@ -701,6 +739,60 @@ export function buildChainGraph(
       status: fromNode.status === 'bogus' ? 'bogus' : 'secure',
       dashed: false,
       cnameEdge: ce,
+    });
+  }
+
+  for (const de of snapshot.dnameEdges ?? []) {
+    const fromNode = nodeById.get(de.dnameRrsetId);
+    const toNode =
+      (de.synthesizedCnameRrsetId ? nodeById.get(de.synthesizedCnameRrsetId) : undefined) ??
+      (de.toRrsetId ? nodeById.get(de.toRrsetId) : undefined) ??
+      (de.toNegativeNodeId ? nodeById.get(de.toNegativeNodeId) : undefined);
+    if (!fromNode || !toNode) continue;
+
+    const sameZone = fromNode.zone === toNode.zone;
+    const goingRight = toNode.x >= fromNode.x;
+    const fromX = sameZone
+      ? fromNode.x + fromNode.width / 2
+      : goingRight
+        ? fromNode.x + fromNode.width
+        : fromNode.x;
+    const fromY = sameZone ? fromNode.y + fromNode.height : fromNode.y + fromNode.height / 2;
+    const toX = sameZone
+      ? toNode.x + toNode.width / 2
+      : goingRight
+        ? toNode.x
+        : toNode.x + toNode.width;
+    const toY = sameZone ? toNode.y : toNode.y + toNode.height / 2;
+
+    const label = de.overflowsWireLimit
+      ? `YXDOMAIN (${de.wireOctetLength}B > 255B)`
+      : de.synthesizedCnameRrsetId
+        ? `DNAME synth (${de.wireOctetLength}B)`
+        : `DNAME → ${displayFqdn(de.synthesizedTarget)}`;
+
+    const edgeStatus: ValidationStatus =
+      fromNode.status === 'bogus' || toNode.status === 'bogus'
+        ? 'bogus'
+        : de.overflowsWireLimit
+          ? 'warning'
+          : fromNode.status === 'insecure'
+            ? 'insecure'
+            : 'secure';
+
+    edges.push({
+      id: de.id,
+      kind: 'dname',
+      fromId: fromNode.id,
+      toId: toNode.id,
+      fromX,
+      fromY,
+      toX,
+      toY,
+      label,
+      status: edgeStatus,
+      dashed: Boolean(de.synthesizedCnameRrsetId || de.overflowsWireLimit),
+      dnameEdge: de,
     });
   }
 
@@ -993,6 +1085,7 @@ export interface ZoneBreadcrumbItem {
   depth: number;
   parentZone: string | null;
   isCnameBranch: boolean;
+  isDnameBranch?: boolean;
   zoneBox: GraphZoneBox;
 }
 
@@ -1008,20 +1101,32 @@ function isZoneSuffixOfTarget(zoneName: string, targetName: string): boolean {
 
 /**
  * Builds ordered clickable zone jump breadcrumbs from the computed graph, marking
- * sibling cross-zone CNAME branches distinctly from primary query delegation hops.
+ * sibling cross-zone CNAME & RFC 6672 DNAME branches distinctly from primary query delegation hops.
  */
 export function buildZoneBreadcrumbs(
   graph: ComputedGraph,
-  snapshot?: Pick<AnalysisSnapshot, 'targetName' | 'cnameEdges'>
+  snapshot?: Pick<AnalysisSnapshot, 'targetName' | 'cnameEdges' | 'dnameEdges'>
 ): ZoneBreadcrumbItem[] {
   const hasCnameEdges =
-    (snapshot?.cnameEdges?.length ?? 0) > 0 || graph.edges.some((e) => e.kind === 'cname');
+    (snapshot?.cnameEdges?.length ?? 0) > 0 ||
+    graph.edges.some((e) => e.kind === 'cname' || e.kind === 'dname');
+  const dnameEdgesList = snapshot?.dnameEdges ?? [];
+  const hasDnameEdges = dnameEdgesList.length > 0 || graph.edges.some((e) => e.kind === 'dname');
   const targetName = snapshot?.targetName ?? '';
 
   return graph.zones.map((zb) => {
     const zoneName = zb.zone.zoneName;
     const isCnameBranch =
       hasCnameEdges && Boolean(targetName) && !isZoneSuffixOfTarget(zoneName, targetName);
+    const isDnameBranch =
+      isCnameBranch &&
+      hasDnameEdges &&
+      (dnameEdgesList.length === 0 ||
+        dnameEdgesList.some(
+          (de) =>
+            isSubdomainOrEqual(de.synthesizedTarget, zoneName) ||
+            isSubdomainOrEqual(de.dnameTarget, zoneName)
+        ));
     return {
       id: zb.id,
       zoneName,
@@ -1030,6 +1135,7 @@ export function buildZoneBreadcrumbs(
       depth: zb.zone.depth,
       parentZone: zb.zone.parentZone,
       isCnameBranch,
+      ...(isDnameBranch ? { isDnameBranch: true } : {}),
       zoneBox: zb,
     };
   });

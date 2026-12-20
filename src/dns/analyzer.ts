@@ -20,6 +20,15 @@ import {
 } from './crypto';
 import { DohSession, type DohClientOptions } from './doh';
 import {
+  computeDnameSubstitution,
+  extractCnameTarget,
+  extractDnameTarget,
+  findBestMatchingDnameInRecords,
+  isStrictSubdomainOf,
+  MAX_DNS_WIRE_NAME_OCTETS,
+  type DnameSubstitutionResult,
+} from './dname';
+import {
   base64ToBytes,
   countDnsLabels,
   displayFqdn,
@@ -65,6 +74,7 @@ import type {
   CdsRolloverAnalysis,
   CnameEdge,
   CtLogFetchResult,
+  DnameEdge,
   DnsRecord,
   DnskeyRdata,
   DohQueryLog,
@@ -576,12 +586,14 @@ function isCandidateZoneApex(
   const cand = normalizeFqdn(candidate);
   if (cand === '.') return true;
 
-  // If candidate itself has a CNAME in SOA or DS answer, it's an alias, NOT a zone apex!
-  const hasCnameAtCand = [
-    ...(soaLog?.packet.answers ?? []),
-    ...(dsLog?.packet.answers ?? []),
-  ].some((r) => r.name === cand && r.type === RR_TYPES.CNAME);
-  if (hasCnameAtCand) return false;
+  // If candidate itself has a CNAME, or lies strictly beneath a covering DNAME, it's an alias/redirected subtree, NOT a zone apex!
+  const answerPool = [...(soaLog?.packet.answers ?? []), ...(dsLog?.packet.answers ?? [])];
+  const hasCnameOrCoveringDname = answerPool.some(
+    (r) =>
+      (r.name === cand && r.type === RR_TYPES.CNAME) ||
+      (r.type === RR_TYPES.DNAME && isStrictSubdomainOf(cand, r.name))
+  );
+  if (hasCnameOrCoveringDname) return false;
 
   // 1. Direct SOA record at candidate owner name
   const hasDirectSoa = [
@@ -846,7 +858,7 @@ export async function runDnsvizAnalysis(
     ]);
   }
 
-  // Phase 2b: Follow any CNAME chains (including cross-zone CNAME targets!)
+  // Phase 2b: Follow any CNAME & RFC 6672 DNAME redirection chains (including cross-zone & RFC 2317 reverse targets!)
   currentPhase = 'targets';
   const visitedTargetPairs = new Set<string>(
     initialProbePairs.map((p) => `${p.owner}|${p.qt}`)
@@ -860,16 +872,23 @@ export async function runDnsvizAnalysis(
       const qtypeNum = stringToRrType(qt);
       const log = findLog(logsSnapshot, name, qtypeNum, true);
       if (!log) continue;
+      if (log.packet.flags.rcode === 6) continue; // YXDOMAIN target overflow stops redirection
 
       let curOwner = name;
       for (let step = 0; step < 8; step++) {
         const cnameRec = log.packet.answers.find(
           (r) => r.name === curOwner && r.type === RR_TYPES.CNAME
         );
-        if (!cnameRec || cnameRec.parsed.kind !== 'GENERIC' || !cnameRec.parsed.target) {
+        let target = cnameRec ? extractCnameTarget(cnameRec) : null;
+        if (!target) {
+          const dnameMatch = findBestMatchingDnameInRecords(log.packet.answers, curOwner);
+          if (dnameMatch && !dnameMatch.substitution.overflowsWireLimit) {
+            target = dnameMatch.substitution.synthesizedTarget;
+          }
+        }
+        if (!target) {
           break;
         }
-        const target = normalizeFqdn(cnameRec.parsed.target);
         const pairKey = `${target}|${qt}`;
         if (!visitedTargetPairs.has(pairKey)) {
           visitedTargetPairs.add(pairKey);
@@ -1440,7 +1459,9 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     const soaLog = findLog(cdLogs, z, RR_TYPES.SOA, true);
     const dsLog = findLog(cdLogs, z, RR_TYPES.DS, true);
     const isCname = (dnskeyLog?.packet.answers ?? []).some(
-      (r) => r.name === z && r.type === RR_TYPES.CNAME
+      (r) =>
+        (r.name === z && r.type === RR_TYPES.CNAME) ||
+        (r.type === RR_TYPES.DNAME && isStrictSubdomainOf(z, r.name))
     );
     if (isCname) {
       allZones.delete(z);
@@ -2043,8 +2064,14 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     }
     authenticatedKeyTagsByZone.set(zoneName, trustedKeysInZone);
 
-    // 4. Verify all RRsets in zoneName
-    for (const grp of zoneGroups) {
+    // 4. Verify all RRsets in zoneName (evaluating DNSKEY & DNAME before CNAME so RFC 6672 §5.3 synthesized CNAMEs validate against their signed DNAME!)
+    const orderedZoneGroups = [...zoneGroups].sort((a, b) => {
+      const rank = (t: number) =>
+        t === RR_TYPES.DNSKEY ? 0 : t === RR_TYPES.DNAME ? 1 : t === RR_TYPES.CNAME ? 2 : 3;
+      return rank(a.type) - rank(b.type);
+    });
+
+    for (const grp of orderedZoneGroups) {
       const rrsetId = grp.id;
       const rrsigs =
         grp.type === RR_TYPES.DNSKEY && grp.name === zoneName
@@ -2114,10 +2141,101 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
         }
       }
 
+      // Check whether this CNAME RRset lies beneath a covering RFC 6672 DNAME RRset in the same zone
+      let synthesizedFromDname: AnalyzedRrset['synthesizedFromDname'];
+      let dnameSynthesisFailed:
+        | { dnameRrset: AnalyzedRrset; dnameTarget: string; sub: DnameSubstitutionResult; actualTarget: string }
+        | undefined;
+      let matchingCoveringDname: AnalyzedRrset | undefined;
+
+      if (grp.type === RR_TYPES.CNAME && grp.records.length > 0) {
+        const candidateDnames = analyzedRrsets
+          .filter((r) => r.type === RR_TYPES.DNAME && isStrictSubdomainOf(grp.name, r.name))
+          .sort((a, b) => countDnsLabels(b.name) - countDnsLabels(a.name));
+        const coveringDname = candidateDnames[0];
+        if (coveringDname && coveringDname.records[0]) {
+          const dnameTarget = extractDnameTarget(coveringDname.records[0]);
+          const actualTarget = extractCnameTarget(grp.records[0]);
+          if (dnameTarget && actualTarget) {
+            const sub = computeDnameSubstitution(grp.name, coveringDname.name, dnameTarget);
+            if (sub) {
+              if (!sub.overflowsWireLimit && actualTarget === sub.synthesizedTarget) {
+                matchingCoveringDname = coveringDname;
+                const cnameTtl = grp.records[0]?.ttl ?? 0;
+                const ttlExceedsDname = cnameTtl > coveringDname.ttl;
+                synthesizedFromDname = {
+                  dnameRrsetId: coveringDname.id,
+                  dnameOwner: coveringDname.name,
+                  dnameTarget,
+                  prefixLabels: sub.prefixLabels,
+                  wireOctetLength: sub.wireOctetLength,
+                  ...(ttlExceedsDname ? { ttlExceedsDname: true } : {}),
+                };
+                if (ttlExceedsDname) {
+                  findings.push({
+                    id: `warn-dname-ttl-${rrsetId}`,
+                    severity: 'warning',
+                    code: 'DNAME_SYNTHESIZED_CNAME_TTL',
+                    title: `Synthesized CNAME TTL (${cnameTtl}s) exceeds covering DNAME TTL (${coveringDname.ttl}s) on ${displayFqdn(grp.name)}`,
+                    detail: `RFC 6672 §3.2 specifies that a server-synthesized CNAME RR SHOULD carry the same TTL as its covering DNAME (${displayFqdn(coveringDname.name)}, TTL ${coveringDname.ttl}s) so caches do not retain the synthesized alias past the DNAME lifetime.`,
+                    rfc: 'RFC 6672 §3.2',
+                    zone: zoneName,
+                    targetId: rrsetId,
+                  });
+                }
+              } else {
+                dnameSynthesisFailed = {
+                  dnameRrset: coveringDname,
+                  dnameTarget,
+                  sub,
+                  actualTarget,
+                };
+              }
+            }
+          }
+        }
+      }
+
       let rrStatus: ValidationStatus = zoneStatus;
       let rrReason = '';
 
-      if (zoneStatus === 'insecure' || zoneStatus === 'indeterminate') {
+      if (dnameSynthesisFailed) {
+        const { dnameRrset, dnameTarget, sub, actualTarget } = dnameSynthesisFailed;
+        rrStatus = 'bogus';
+        rrReason = sub.overflowsWireLimit
+          ? `RFC 6672 §2.2 violation: synthesized CNAME target (${sub.wireOctetLength} octets) exceeds ${MAX_DNS_WIRE_NAME_OCTETS}-octet DNS wire limit`
+          : `RFC 6672 §5.3 violation: synthesized CNAME target ${displayFqdn(actualTarget)} does not match signed DNAME substitution ${displayFqdn(sub.synthesizedTarget)}`;
+        findings.push({
+          id: `err-dname-synth-${rrsetId}`,
+          severity: 'error',
+          code: 'DNAME_SYNTHESIS_MISMATCH',
+          title: `Synthesized CNAME mismatch under DNAME ${displayFqdn(dnameRrset.name)} on ${displayFqdn(grp.name)}`,
+          detail: sub.overflowsWireLimit
+            ? `${displayFqdn(grp.name)} CNAME ${displayFqdn(actualTarget)} was returned under ${displayFqdn(dnameRrset.name)} DNAME ${displayFqdn(dnameTarget)}, whose RFC 6672 §2.2 substitution (${sub.wireOctetLength} wire octets) exceeds the 255-octet DNS name limit and MUST return RCODE 6 (YXDOMAIN) instead.`
+            : `${displayFqdn(grp.name)} returned CNAME → ${displayFqdn(actualTarget)}, which does not match the deterministic RFC 6672 §2.2 suffix substitution (${displayFqdn(sub.synthesizedTarget)}) required by ${displayFqdn(dnameRrset.name)} DNAME ${displayFqdn(dnameTarget)}.`,
+          rfc: 'RFC 6672 §2.2 / §5.3',
+          zone: zoneName,
+          targetId: rrsetId,
+        });
+      } else if (matchingCoveringDname && rrsigs.length === 0) {
+        // RFC 6672 §5.3: Unsigned server-synthesized CNAME is authenticated by verifying RRSIG(DNAME) + deterministic suffix substitution!
+        if (
+          matchingCoveringDname.status === 'secure' ||
+          matchingCoveringDname.status === 'warning'
+        ) {
+          rrStatus =
+            synthesizedFromDname?.ttlExceedsDname || matchingCoveringDname.status === 'warning'
+              ? 'warning'
+              : 'secure';
+          rrReason = `RFC 6672 §5.3 server-synthesized CNAME authenticated by signed DNAME (${displayFqdn(matchingCoveringDname.name)} → ${displayFqdn(synthesizedFromDname!.dnameTarget)})`;
+        } else if (matchingCoveringDname.status === 'bogus') {
+          rrStatus = 'bogus';
+          rrReason = `Server-synthesized CNAME relies on unauthenticated/bogus DNAME (${displayFqdn(matchingCoveringDname.name)})`;
+        } else {
+          rrStatus = matchingCoveringDname.status;
+          rrReason = `RFC 6672 server-synthesized CNAME from unsigned DNAME (${displayFqdn(matchingCoveringDname.name)} → ${displayFqdn(synthesizedFromDname!.dnameTarget)})`;
+        }
+      } else if (zoneStatus === 'insecure' || zoneStatus === 'indeterminate') {
         rrStatus = zoneStatus;
         rrReason =
           rrsigs.length > 0
@@ -2183,7 +2301,58 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
         isQueryTarget: grp.isQueryTarget,
         status: rrStatus,
         statusReason: rrReason,
+        ...(synthesizedFromDname ? { synthesizedFromDname } : {}),
       });
+    }
+
+    // 4b. RFC 6672 §2.4 DNAME + CNAME Coexistence Audit & Subtree Redirection Diagnostics
+    for (const dnameRrset of analyzedRrsets.filter((r) => r.type === RR_TYPES.DNAME)) {
+      const dnameTarget = dnameRrset.records[0] ? extractDnameTarget(dnameRrset.records[0]) : null;
+      const coexistingCname = analyzedRrsets.find(
+        (r) => r.type === RR_TYPES.CNAME && r.name === dnameRrset.name
+      );
+      const nsecWithBoth = analyzedRrsets.find(
+        (r) =>
+          r.type === RR_TYPES.NSEC &&
+          r.name === dnameRrset.name &&
+          r.records.some(
+            (rec) =>
+              rec.parsed.kind === 'NSEC' &&
+              rec.parsed.typeNames.includes('DNAME') &&
+              rec.parsed.typeNames.includes('CNAME')
+          )
+      );
+
+      if (coexistingCname || nsecWithBoth) {
+        if (coexistingCname) {
+          coexistingCname.status = 'bogus';
+          coexistingCname.statusReason = `Illegal RFC 6672 §2.4 CNAME coexistence with DNAME at ${displayFqdn(dnameRrset.name)}`;
+        }
+        dnameRrset.status = 'bogus';
+        dnameRrset.statusReason = `Illegal RFC 6672 §2.4 DNAME + CNAME coexistence at ${displayFqdn(dnameRrset.name)}`;
+        findings.push({
+          id: `err-dname-cname-coexist-${zoneName}-${dnameRrset.name}`,
+          severity: 'error',
+          code: 'DNAME_CNAME_COEXISTENCE',
+          title: `Illegal DNAME + CNAME coexistence at ${displayFqdn(dnameRrset.name)}`,
+          detail: `Owner ${displayFqdn(dnameRrset.name)} in zone ${zoneName} publishes both a DNAME${dnameTarget ? ` (→ ${displayFqdn(dnameTarget)})` : ''} and a CNAME record${nsecWithBoth && !coexistingCname ? ' (attested in NSEC type bitmap)' : ''}. RFC 6672 §2.4 strictly forbids CNAME and DNAME from coexisting at the same owner name.`,
+          remediation: `Remove either the CNAME or the DNAME at ${displayFqdn(dnameRrset.name)}; use DNAME for subtree redirection below ${displayFqdn(dnameRrset.name)}, or CNAME to alias only the single owner name.`,
+          rfc: 'RFC 6672 §2.4',
+          zone: zoneName,
+          targetId: dnameRrset.id,
+        });
+      } else if (dnameTarget) {
+        findings.push({
+          id: `info-dname-subtree-${zoneName}-${dnameRrset.name}`,
+          severity: 'info',
+          code: 'DNAME_SUBTREE_REDIRECTION',
+          title: `RFC 6672 DNAME subtree redirection: *.${displayFqdn(dnameRrset.name)} → *.${displayFqdn(dnameTarget)}`,
+          detail: `${displayFqdn(dnameRrset.name)} (${dnameRrset.status.toUpperCase()}) redirects all descendant names beneath ${displayFqdn(dnameRrset.name)} to ${displayFqdn(dnameTarget)} via RFC 6672 DNAME substitution.`,
+          rfc: 'RFC 6672',
+          zone: zoneName,
+          targetId: dnameRrset.id,
+        });
+      }
     }
 
     // 5. Build AnalyzedDnskey list (including phantom MISSING keys!)
@@ -3173,8 +3342,9 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     });
   }
 
-  // 6. Build CNAME Edges & Target Negative Response Nodes (NXDOMAIN / NODATA)
+  // 6. Build CNAME & RFC 6672 DNAME Edges & Target Negative Response Nodes (NXDOMAIN / NODATA / YXDOMAIN)
   const cnameEdges: CnameEdge[] = [];
+  const dnameEdges: DnameEdge[] = [];
   const targetProbes: Array<{ owner: string; qt: string }> = queryTypes
     .filter((qt) => !(queriedEmail && (qt === 'OPENPGPKEY' || qt === 'SMIMEA')))
     .map((qt) => ({
@@ -3194,33 +3364,165 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     }
   }
 
+  const findCoveringAnalyzedDname = (ownerFqdn: string): {
+    dnameRrset: AnalyzedRrset;
+    dnameTarget: string;
+    sub: DnameSubstitutionResult;
+  } | null => {
+    const candidates: Array<{
+      dnameRrset: AnalyzedRrset;
+      dnameTarget: string;
+      sub: DnameSubstitutionResult;
+      depth: number;
+    }> = [];
+    for (const z of zonesByName.values()) {
+      for (const rr of z.rrsets) {
+        if (rr.type !== RR_TYPES.DNAME || !rr.records[0]) continue;
+        if (!isStrictSubdomainOf(ownerFqdn, rr.name)) continue;
+        const dTarget = extractDnameTarget(rr.records[0]);
+        if (!dTarget) continue;
+        const sub = computeDnameSubstitution(ownerFqdn, rr.name, dTarget);
+        if (!sub) continue;
+        candidates.push({
+          dnameRrset: rr,
+          dnameTarget: dTarget,
+          sub,
+          depth: countDnsLabels(rr.name),
+        });
+      }
+    }
+    candidates.sort((a, b) => b.depth - a.depth);
+    return candidates[0] ?? null;
+  };
+
   for (const { owner: probeOwner, qt } of targetProbes) {
     const qtypeNum = stringToRrType(qt);
     const initialLog = findLog(cdLogs, probeOwner, qtypeNum, true);
     if (!initialLog) continue;
 
-    // Follow CNAME hops starting at probeOwner
+    // Follow CNAME & DNAME hops starting at probeOwner
     let curName = probeOwner;
     const seenCnames = new Set<string>([curName]);
     let lastCnameRrsetId: string | undefined;
     let lastCnameFrom: string | undefined;
+    let lastAliasViaDnameId: string | undefined;
+    let lastAliasIsDnameDirect = false;
+    let lastDirectDnameInfo:
+      | { dnameRrset: AnalyzedRrset; dnameTarget: string; sub: DnameSubstitutionResult }
+      | undefined;
 
     for (let step = 0; step < 8; step++) {
-      // Find CNAME RRset for curName across analyzed zones
+      // Find explicit CNAME RRset for curName across analyzed zones
       let cnameRrset: AnalyzedRrset | undefined;
       for (const z of zonesByName.values()) {
         cnameRrset = z.rrsets.find((r) => r.name === curName && r.type === RR_TYPES.CNAME);
         if (cnameRrset) break;
       }
-      if (!cnameRrset || qt === 'CNAME') break;
 
-      const targetField =
-        cnameRrset.records[0]?.parsed.kind === 'GENERIC'
-          ? cnameRrset.records[0].parsed.target
-          : undefined;
-      if (!targetField) break;
-      const nextName = normalizeFqdn(targetField);
+      if (cnameRrset && qt !== 'CNAME') {
+        const nextName = cnameRrset.records[0] ? extractCnameTarget(cnameRrset.records[0]) : null;
+        if (!nextName) break;
 
+        if (cnameRrset.synthesizedFromDname) {
+          const synthMeta = cnameRrset.synthesizedFromDname;
+          const dnameEdgeId = `dname-${synthMeta.dnameOwner}-${curName}-${qt}`;
+          if (!dnameEdges.some((de) => de.id === dnameEdgeId)) {
+            dnameEdges.push({
+              id: dnameEdgeId,
+              dnameRrsetId: synthMeta.dnameRrsetId,
+              dnameOwner: synthMeta.dnameOwner,
+              dnameTarget: synthMeta.dnameTarget,
+              queriedName: curName,
+              prefixLabels: synthMeta.prefixLabels,
+              synthesizedTarget: nextName,
+              wireOctetLength: synthMeta.wireOctetLength,
+              overflowsWireLimit: false,
+              synthesizedCnameRrsetId: cnameRrset.id,
+              qtypeName: qt,
+            });
+          }
+        }
+
+        if (lastCnameRrsetId && lastCnameFrom) {
+          const edgeId = `cname-${lastCnameFrom}-${curName}-${qt}`;
+          if (!cnameEdges.some((e) => e.id === edgeId)) {
+            cnameEdges.push({
+              id: edgeId,
+              fromRrsetId: lastCnameRrsetId,
+              fromName: lastCnameFrom,
+              toName: curName,
+              toRrsetId: cnameRrset.id,
+              qtypeName: qt,
+              ...(lastAliasViaDnameId ? { synthesizedByDnameRrsetId: lastAliasViaDnameId } : {}),
+              ...(lastAliasIsDnameDirect ? { isDnameDirect: true } : {}),
+            });
+          }
+          if (lastAliasIsDnameDirect && lastDirectDnameInfo) {
+            const directEdgeId = `dname-${lastDirectDnameInfo.dnameRrset.name}-${lastCnameFrom}-${qt}`;
+            if (!dnameEdges.some((de) => de.id === directEdgeId)) {
+              dnameEdges.push({
+                id: directEdgeId,
+                dnameRrsetId: lastDirectDnameInfo.dnameRrset.id,
+                dnameOwner: lastDirectDnameInfo.dnameRrset.name,
+                dnameTarget: lastDirectDnameInfo.dnameTarget,
+                queriedName: lastCnameFrom,
+                prefixLabels: lastDirectDnameInfo.sub.prefixLabels,
+                synthesizedTarget: curName,
+                wireOctetLength: lastDirectDnameInfo.sub.wireOctetLength,
+                overflowsWireLimit: false,
+                toRrsetId: cnameRrset.id,
+                qtypeName: qt,
+              });
+            }
+          }
+        }
+
+        lastCnameRrsetId = cnameRrset.id;
+        lastCnameFrom = curName;
+        lastAliasViaDnameId = cnameRrset.synthesizedFromDname?.dnameRrsetId;
+        lastAliasIsDnameDirect = false;
+        lastDirectDnameInfo = undefined;
+        if (seenCnames.has(nextName)) break;
+        seenCnames.add(nextName);
+        curName = nextName;
+        continue;
+      }
+
+      // If user queried QTYPE=CNAME at curName and curName itself was synthesized by a DNAME, record the DnameEdge to that CNAME target RRset!
+      if (cnameRrset && qt === 'CNAME' && cnameRrset.synthesizedFromDname) {
+        const synthMeta = cnameRrset.synthesizedFromDname;
+        const nextName = cnameRrset.records[0] ? extractCnameTarget(cnameRrset.records[0]) : null;
+        if (nextName) {
+          const dnameEdgeId = `dname-${synthMeta.dnameOwner}-${curName}-${qt}`;
+          if (!dnameEdges.some((de) => de.id === dnameEdgeId)) {
+            dnameEdges.push({
+              id: dnameEdgeId,
+              dnameRrsetId: synthMeta.dnameRrsetId,
+              dnameOwner: synthMeta.dnameOwner,
+              dnameTarget: synthMeta.dnameTarget,
+              queriedName: curName,
+              prefixLabels: synthMeta.prefixLabels,
+              synthesizedTarget: nextName,
+              wireOctetLength: synthMeta.wireOctetLength,
+              overflowsWireLimit: false,
+              synthesizedCnameRrsetId: cnameRrset.id,
+              qtypeName: qt,
+            });
+          }
+        }
+        break;
+      }
+
+      // Otherwise check for an implicit RFC 6672 DNAME redirection (where packet included DNAME without synthesizing a CNAME RR)
+      const coveringDname = findCoveringAnalyzedDname(curName);
+      if (!coveringDname) break;
+      const stepLog = findLog(cdLogs, curName, qtypeNum, true) ?? initialLog;
+      if (stepLog.packet.flags.rcode === 6 || coveringDname.sub.overflowsWireLimit) {
+        // Leave curName at the overflowing owner so YXDOMAIN handling below creates the YXDOMAIN node & DnameEdge!
+        break;
+      }
+
+      const nextName = coveringDname.sub.synthesizedTarget;
       if (lastCnameRrsetId && lastCnameFrom) {
         const edgeId = `cname-${lastCnameFrom}-${curName}-${qt}`;
         if (!cnameEdges.some((e) => e.id === edgeId)) {
@@ -3229,14 +3531,19 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
             fromRrsetId: lastCnameRrsetId,
             fromName: lastCnameFrom,
             toName: curName,
-            toRrsetId: cnameRrset.id,
+            toRrsetId: coveringDname.dnameRrset.id,
             qtypeName: qt,
+            ...(lastAliasViaDnameId ? { synthesizedByDnameRrsetId: lastAliasViaDnameId } : {}),
+            ...(lastAliasIsDnameDirect ? { isDnameDirect: true } : {}),
           });
         }
       }
 
-      lastCnameRrsetId = cnameRrset.id;
+      lastCnameRrsetId = coveringDname.dnameRrset.id;
       lastCnameFrom = curName;
+      lastAliasViaDnameId = coveringDname.dnameRrset.id;
+      lastAliasIsDnameDirect = true;
+      lastDirectDnameInfo = coveringDname;
       if (seenCnames.has(nextName)) break;
       seenCnames.add(nextName);
       curName = nextName;
@@ -3262,15 +3569,121 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
           toName: curName,
           toRrsetId: targetRrset.id,
           qtypeName: qt,
+          ...(lastAliasViaDnameId ? { synthesizedByDnameRrsetId: lastAliasViaDnameId } : {}),
+          ...(lastAliasIsDnameDirect ? { isDnameDirect: true } : {}),
         });
+      }
+      if (lastAliasIsDnameDirect && lastDirectDnameInfo) {
+        const directEdgeId = `dname-${lastDirectDnameInfo.dnameRrset.name}-${lastCnameFrom}-${qt}`;
+        if (!dnameEdges.some((de) => de.id === directEdgeId)) {
+          dnameEdges.push({
+            id: directEdgeId,
+            dnameRrsetId: lastDirectDnameInfo.dnameRrset.id,
+            dnameOwner: lastDirectDnameInfo.dnameRrset.name,
+            dnameTarget: lastDirectDnameInfo.dnameTarget,
+            queriedName: lastCnameFrom,
+            prefixLabels: lastDirectDnameInfo.sub.prefixLabels,
+            synthesizedTarget: curName,
+            wireOctetLength: lastDirectDnameInfo.sub.wireOctetLength,
+            overflowsWireLimit: false,
+            toRrsetId: targetRrset.id,
+            qtypeName: qt,
+          });
+        }
       }
     }
 
-    // If no targetRrset exists (and not satisfied by CNAME when querying CNAME), create NegativeNode (NXDOMAIN / NODATA)!
+    // If no targetRrset exists (and not satisfied by CNAME when querying CNAME), create NegativeNode (NXDOMAIN / NODATA / YXDOMAIN)!
     if (!targetRrset) {
       const targetLog = findLog(cdLogs, curName, qtypeNum, true) ?? initialLog;
       const rcode = targetLog.packet.flags.rcode;
-      if (rcode === 0 || rcode === 3) {
+      const coveringYxDname = findCoveringAnalyzedDname(curName);
+
+      if (rcode === 6 || (coveringYxDname && coveringYxDname.sub.overflowsWireLimit)) {
+        const authZoneName =
+          coveringYxDname?.dnameRrset.zone ??
+          findAuthoritativeZoneForOwner(curName, qtypeNum, undefined, allZones);
+        const authZone = zonesByName.get(authZoneName);
+        if (authZone) {
+          let yxStatus: ValidationStatus = authZone.status;
+          let yxSummary = `RCODE 6 (YXDOMAIN): DNAME target substitution for ${displayFqdn(curName)} exceeded the ${MAX_DNS_WIRE_NAME_OCTETS}-octet DNS wire name limit.`;
+
+          if (coveringYxDname) {
+            const { dnameRrset, dnameTarget, sub } = coveringYxDname;
+            if (dnameRrset.status === 'secure' || dnameRrset.status === 'warning') {
+              yxStatus = 'warning';
+              yxSummary = `Authenticated RCODE 6 (YXDOMAIN): signed DNAME (${displayFqdn(dnameRrset.name)} → ${displayFqdn(dnameTarget)}) produces a ${sub.wireOctetLength}-octet target (> ${MAX_DNS_WIRE_NAME_OCTETS}-octet RFC 1035 / RFC 6672 wire limit).`;
+            } else if (dnameRrset.status === 'bogus') {
+              yxStatus = 'bogus';
+              yxSummary = `Unauthenticated YXDOMAIN: covering DNAME (${displayFqdn(dnameRrset.name)}) failed RRSIG verification.`;
+            } else {
+              yxStatus = dnameRrset.status;
+              yxSummary = `Unsigned RCODE 6 (YXDOMAIN): DNAME (${displayFqdn(dnameRrset.name)} → ${displayFqdn(dnameTarget)}) produces a ${sub.wireOctetLength}-octet target (> ${MAX_DNS_WIRE_NAME_OCTETS} octets).`;
+            }
+          } else if (authZone.status === 'secure' || authZone.status === 'warning') {
+            yxStatus = 'bogus';
+            yxSummary = `Unauthenticated RCODE 6 (YXDOMAIN) in signed zone ${authZoneName}: response omitted the signed DNAME RRset required by RFC 6672 §5.3 to prove the >255-octet overflow.`;
+          }
+
+          const negId = `neg-${authZoneName}-${curName}-${qt}-YXDOMAIN`;
+          if (!authZone.negativeNodes.some((n) => n.id === negId)) {
+            authZone.negativeNodes.push({
+              id: negId,
+              zone: authZoneName,
+              qname: curName,
+              qtypeName: qt,
+              kind: 'YXDOMAIN',
+              proof: {
+                kind: 'YXDOMAIN',
+                qname: curName,
+                qtype: qt,
+                protocol: 'NONE',
+                valid: yxStatus !== 'bogus',
+                optOutUsed: false,
+                items: [],
+                status: yxStatus,
+                summary: yxSummary,
+              },
+              coveringRrsetIds: coveringYxDname ? [coveringYxDname.dnameRrset.id] : [],
+              status: yxStatus,
+            });
+          }
+
+          findings.push({
+            id: `err-dname-yxdomain-${curName}-${qt}`,
+            severity: 'error',
+            code: 'DNAME_YXDOMAIN_OVERFLOW',
+            title: coveringYxDname
+              ? `RCODE 6 (YXDOMAIN): DNAME target overflow (${coveringYxDname.sub.wireOctetLength} octets > 255B) on ${displayFqdn(curName)}`
+              : `RCODE 6 (YXDOMAIN): DNAME target length overflow (> 255 wire octets) on ${displayFqdn(curName)}`,
+            detail: yxSummary,
+            remediation:
+              'Shorten either the DNAME target domain or the queried subdomain prefix labels so the substituted wire name stays <= 255 octets (and <= 63 octets per label).',
+            rfc: 'RFC 6672 §2.2 / §5.3',
+            zone: authZoneName,
+            targetId: negId,
+          });
+
+          if (coveringYxDname) {
+            const yxEdgeId = `dname-${coveringYxDname.dnameRrset.name}-${curName}-${qt}-yxdomain`;
+            if (!dnameEdges.some((de) => de.id === yxEdgeId)) {
+              dnameEdges.push({
+                id: yxEdgeId,
+                dnameRrsetId: coveringYxDname.dnameRrset.id,
+                dnameOwner: coveringYxDname.dnameRrset.name,
+                dnameTarget: coveringYxDname.dnameTarget,
+                queriedName: curName,
+                prefixLabels: coveringYxDname.sub.prefixLabels,
+                synthesizedTarget: coveringYxDname.sub.synthesizedTarget,
+                wireOctetLength: coveringYxDname.sub.wireOctetLength,
+                overflowsWireLimit: true,
+                toNegativeNodeId: negId,
+                qtypeName: qt,
+              });
+            }
+          }
+        }
+      } else if (rcode === 0 || rcode === 3) {
         const negKind: 'NXDOMAIN' | 'NODATA' = rcode === 3 ? 'NXDOMAIN' : 'NODATA';
         const authZoneName = findAuthoritativeZoneForOwner(curName, qtypeNum, undefined, allZones);
         const authZone = zonesByName.get(authZoneName);
@@ -3391,7 +3804,27 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
                 toName: curName,
                 toNegativeNodeId: negId,
                 qtypeName: qt,
+                ...(lastAliasViaDnameId ? { synthesizedByDnameRrsetId: lastAliasViaDnameId } : {}),
+                ...(lastAliasIsDnameDirect ? { isDnameDirect: true } : {}),
               });
+            }
+            if (lastAliasIsDnameDirect && lastDirectDnameInfo) {
+              const directNegEdgeId = `dname-${lastDirectDnameInfo.dnameRrset.name}-${lastCnameFrom}-${qt}`;
+              if (!dnameEdges.some((de) => de.id === directNegEdgeId)) {
+                dnameEdges.push({
+                  id: directNegEdgeId,
+                  dnameRrsetId: lastDirectDnameInfo.dnameRrset.id,
+                  dnameOwner: lastDirectDnameInfo.dnameRrset.name,
+                  dnameTarget: lastDirectDnameInfo.dnameTarget,
+                  queriedName: lastCnameFrom,
+                  prefixLabels: lastDirectDnameInfo.sub.prefixLabels,
+                  synthesizedTarget: curName,
+                  wireOctetLength: lastDirectDnameInfo.sub.wireOctetLength,
+                  overflowsWireLimit: false,
+                  toNegativeNodeId: negId,
+                  qtypeName: qt,
+                });
+              }
             }
             if (negKind === 'NXDOMAIN' && !curName.endsWith('.in-addr.arpa.')) {
               const danglingCnameId = `warn-dangling-cname-${lastCnameFrom}-${curName}`;
@@ -3562,15 +3995,22 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     return isTargetAnc || isEmailDaneAnc || isCnameTargetAnc;
   });
 
-  // Check target RRset / negativeNode statuses specifically
+  // Check target RRset / negativeNode statuses + intermediate CNAME / DNAME hop statuses
+  const rrsetStatusById = new Map<string, ValidationStatus>();
   const targetElementStatuses: ValidationStatus[] = [];
   for (const z of zones) {
+    for (const r of z.rrsets) {
+      rrsetStatusById.set(r.id, r.status);
+    }
     if (isSpecializedMode && !isSubdomainOrEqual(targetName, z.zoneName)) {
       continue;
     }
     for (const r of z.rrsets) {
       if (r.isQueryTarget && (!isSpecializedMode || r.name === targetName)) {
         targetElementStatuses.push(r.status);
+      }
+      if (!isSpecializedMode && r.type === RR_TYPES.DNAME && r.status === 'bogus') {
+        targetElementStatuses.push('bogus');
       }
     }
     for (const n of z.negativeNodes) {
@@ -3580,10 +4020,23 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     }
   }
 
+  const aliasHopStatuses: ValidationStatus[] = [];
+  if (!isSpecializedMode) {
+    for (const ce of cnameEdges) {
+      const hopSt = rrsetStatusById.get(ce.fromRrsetId);
+      if (hopSt) aliasHopStatuses.push(hopSt);
+    }
+    for (const de of dnameEdges) {
+      const hopSt = rrsetStatusById.get(de.dnameRrsetId);
+      if (hopSt) aliasHopStatuses.push(hopSt);
+    }
+  }
+
   let dnssecOverallStatus: ValidationStatus = 'secure';
   const allRelevantStatuses = [
     ...targetLeafZones.map((z) => z.status),
     ...targetElementStatuses,
+    ...aliasHopStatuses,
   ];
 
   if (allRelevantStatuses.includes('bogus')) {
@@ -3592,6 +4045,8 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     targetElementStatuses.length > 0 &&
     targetElementStatuses.every((s) => s === 'insecure')
   ) {
+    dnssecOverallStatus = 'insecure';
+  } else if (aliasHopStatuses.includes('insecure')) {
     dnssecOverallStatus = 'insecure';
   } else if (targetLeafZones[targetLeafZones.length - 1]?.status === 'insecure') {
     dnssecOverallStatus = 'insecure';
@@ -3686,6 +4141,7 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
       queries,
       zones,
       cnameEdges,
+      dnameEdges,
       overallStatus: dnssecOverallStatus,
     });
     reverseDns = rdnsEval.reverseDns;
@@ -3769,6 +4225,7 @@ export async function evaluateSnapshotFromLogs(input: EvaluateInput): Promise<An
     resolverVerdict,
     zones,
     cnameEdges,
+    ...(dnameEdges.length > 0 ? { dnameEdges } : {}),
     findings: sortedFindings,
     queries,
     trustAnchorsUsed: trustAnchors,
@@ -3786,31 +4243,73 @@ function evaluateReverseDnsFromSnapshotData(params: {
   queries: DohQueryLog[];
   zones: ZoneAnalysis[];
   cnameEdges: CnameEdge[];
+  dnameEdges?: DnameEdge[];
   overallStatus: ValidationStatus;
 }): { reverseDns: ReverseDnsAnalysis; findings: AuditFinding[] } {
-  const { reverseIpTarget, queries, zones, cnameEdges, overallStatus } = params;
+  const { reverseIpTarget, queries, zones, cnameEdges, dnameEdges = [], overallStatus } = params;
   const findings: AuditFinding[] = [];
 
-  // 1. Walk any CNAME chain from reverseIpTarget.arpaFqdn to terminal PTR owner (e.g. RFC 2317 classless delegation)
+  const rrsetById = new Map<string, AnalyzedRrset>();
+  for (const z of zones) {
+    for (const r of z.rrsets) {
+      rrsetById.set(r.id, r);
+    }
+  }
+
+  // 1. Walk any CNAME & RFC 6672 DNAME chain from reverseIpTarget.arpaFqdn to terminal PTR owner (e.g. RFC 2317 classless delegation)
   const cnameChain: string[] = [];
+  const hopStatuses: ValidationStatus[] = [];
+  let traversedDname: { dnameOwner: string; dnameTarget: string } | undefined;
   let resolvedOwner = reverseIpTarget.arpaFqdn;
   const seenCname = new Set<string>([resolvedOwner]);
+
   for (let hop = 0; hop < 8; hop++) {
     const edge = cnameEdges.find((e) => e.fromName === resolvedOwner && e.qtypeName === 'PTR');
     if (edge) {
+      const fromRr = rrsetById.get(edge.fromRrsetId);
+      if (fromRr) {
+        hopStatuses.push(fromRr.status);
+        if (fromRr.synthesizedFromDname && !traversedDname) {
+          traversedDname = {
+            dnameOwner: fromRr.synthesizedFromDname.dnameOwner,
+            dnameTarget: fromRr.synthesizedFromDname.dnameTarget,
+          };
+        }
+      }
+      if (!traversedDname && edge.synthesizedByDnameRrsetId) {
+        const matchDe = dnameEdges.find((de) => de.dnameRrsetId === edge.synthesizedByDnameRrsetId);
+        if (matchDe) {
+          traversedDname = {
+            dnameOwner: matchDe.dnameOwner,
+            dnameTarget: matchDe.dnameTarget,
+          };
+        }
+      }
       cnameChain.push(edge.toName);
       resolvedOwner = edge.toName;
       if (seenCname.has(resolvedOwner)) break;
       seenCname.add(resolvedOwner);
       continue;
     }
+
     const log = queries.find((q) => q.qname === resolvedOwner && q.qtype === RR_TYPES.PTR && q.cd);
     const cnameAns = log?.packet.answers.find(
       (r) => r.name === resolvedOwner && r.type === RR_TYPES.CNAME
     );
-    if (cnameAns && cnameAns.parsed.kind === 'GENERIC' && cnameAns.parsed.target) {
-      const next = normalizeFqdn(cnameAns.parsed.target);
-      if (seenCname.has(next)) break;
+    const dnameAns =
+      !cnameAns && log ? findBestMatchingDnameInRecords(log.packet.answers, resolvedOwner) : null;
+    const next = cnameAns
+      ? extractCnameTarget(cnameAns)
+      : dnameAns && !dnameAns.substitution.overflowsWireLimit
+        ? dnameAns.substitution.synthesizedTarget
+        : null;
+    if (next && !seenCname.has(next)) {
+      if (dnameAns && !traversedDname) {
+        traversedDname = {
+          dnameOwner: dnameAns.dnameOwner,
+          dnameTarget: dnameAns.dnameTarget,
+        };
+      }
       cnameChain.push(next);
       resolvedOwner = next;
       seenCname.add(next);
@@ -3820,15 +4319,38 @@ function evaluateReverseDnsFromSnapshotData(params: {
   }
 
   const isRfc2317ClasslessDelegation =
-    cnameChain.length > 0 && reverseIpTarget.arpaFqdn.endsWith('.in-addr.arpa.');
+    (cnameChain.length > 0 && reverseIpTarget.arpaFqdn.endsWith('.in-addr.arpa.')) ||
+    Boolean(reverseIpTarget.isRfc2317ArpaName) ||
+    (Boolean(traversedDname) && reverseIpTarget.arpaFqdn.endsWith('.arpa.'));
+
+  const delegationMechanism: ReverseDnsAnalysis['delegationMechanism'] = traversedDname
+    ? 'dname'
+    : cnameChain.length > 0
+      ? 'cname'
+      : reverseIpTarget.isRfc2317ArpaName
+        ? 'direct-rfc2317'
+        : undefined;
+
   if (isRfc2317ClasslessDelegation) {
+    const title =
+      delegationMechanism === 'dname' && traversedDname
+        ? `RFC 6672 / RFC 2317 DNAME reverse delegation (${reverseIpTarget.displayArpa})`
+        : delegationMechanism === 'direct-rfc2317'
+          ? `RFC 2317 classless IN-ADDR.ARPA reverse target (${reverseIpTarget.displayArpa})`
+          : `RFC 2317 classless IN-ADDR.ARPA CNAME delegation (${reverseIpTarget.displayArpa})`;
+    const detail =
+      delegationMechanism === 'dname' && traversedDname
+        ? `${reverseIpTarget.displayArpa} delegates reverse DNS via DNAME subtree *.${displayFqdn(traversedDname.dnameOwner)} → *.${displayFqdn(traversedDname.dnameTarget)} (${cnameChain.map(displayFqdn).join(' -> ')}) per RFC 6672 / RFC 2317.`
+        : delegationMechanism === 'direct-rfc2317'
+          ? `${reverseIpTarget.displayArpa} is a direct RFC 2317 classless IN-ADDR.ARPA host name for ${reverseIpTarget.ip}${reverseIpTarget.rfc2317SubnetLabel ? ` (subnet container "${reverseIpTarget.rfc2317SubnetLabel}")` : ''}.`
+          : `${reverseIpTarget.displayArpa} delegates reverse DNS via CNAME chain (${cnameChain.map(displayFqdn).join(' -> ')}) per RFC 2317.`;
     findings.push({
       id: `info-rfc2317-${reverseIpTarget.arpaFqdn}`,
       severity: 'info',
       code: 'RFC2317_CLASSLESS_RDNS',
-      title: `RFC 2317 classless IN-ADDR.ARPA CNAME delegation (${reverseIpTarget.displayArpa})`,
-      detail: `${reverseIpTarget.displayArpa} delegates reverse DNS via CNAME chain (${cnameChain.map(displayFqdn).join(' -> ')}) per RFC 2317.`,
-      rfc: 'RFC 2317',
+      title,
+      detail,
+      rfc: delegationMechanism === 'dname' ? 'RFC 6672 / RFC 2317' : 'RFC 2317',
     });
   }
 
@@ -3867,8 +4389,18 @@ function evaluateReverseDnsFromSnapshotData(params: {
     ptrStatus = 'nodata';
   }
 
-  const ptrDnssecStatus: ValidationStatus =
+  const terminalPtrStatus: ValidationStatus =
     ptrRrset?.status ?? ptrNegNode?.status ?? overallStatus;
+  const combinedPtrChainStatuses = [...hopStatuses, terminalPtrStatus];
+  const ptrDnssecStatus: ValidationStatus = combinedPtrChainStatuses.includes('bogus')
+    ? 'bogus'
+    : combinedPtrChainStatuses.includes('insecure')
+      ? 'insecure'
+      : combinedPtrChainStatuses.includes('indeterminate')
+        ? 'indeterminate'
+        : combinedPtrChainStatuses.includes('warning')
+          ? 'warning'
+          : 'secure';
 
   // 2. Evaluate Forward-Confirmed Reverse DNS (FCrDNS) for each PTR target hostname
   const canonicalTargetIp =
@@ -4130,6 +4662,8 @@ function evaluateReverseDnsFromSnapshotData(params: {
       ptrNegativeNodeId: ptrNegNode?.id,
       cnameChain,
       isRfc2317ClasslessDelegation,
+      ...(delegationMechanism ? { delegationMechanism } : {}),
+      ...(traversedDname ? { dnameDelegation: traversedDname } : {}),
       targets,
       fcrdnsStatus,
       fcrdnsSummary,

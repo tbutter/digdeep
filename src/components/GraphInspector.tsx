@@ -76,6 +76,12 @@ function getCliTargetForSelection(
         qtypeName: e.cnameEdge.qtypeName,
       };
     }
+    if (e.dnameEdge) {
+      return {
+        qname: e.dnameEdge.queriedName,
+        qtypeName: e.dnameEdge.qtypeName,
+      };
+    }
     if (e.proof) {
       return {
         qname: e.proof.qname,
@@ -533,6 +539,30 @@ export function GraphInspector({
                   <p className="text-xs text-slate-600 dark:text-slate-300">
                     {selection.node.rrset.statusReason}
                   </p>
+                  {selection.node.rrset.synthesizedFromDname && (
+                    <div
+                      data-testid="inspector-dname-synthesis-box"
+                      className="rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 p-2.5 text-xs space-y-1"
+                    >
+                      <div className="font-semibold text-fuchsia-700 dark:text-fuchsia-300">
+                        RFC 6672 §5.3 Server-Synthesized CNAME
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 space-y-0.5">
+                        <div>
+                          DNAME Rule: *.{selection.node.rrset.synthesizedFromDname.dnameOwner} → *.
+                          {selection.node.rrset.synthesizedFromDname.dnameTarget}
+                        </div>
+                        <div>
+                          Substituted Prefix:{' '}
+                          {selection.node.rrset.synthesizedFromDname.prefixLabels.join('.')}
+                        </div>
+                        <div>
+                          Wire Target Length:{' '}
+                          {selection.node.rrset.synthesizedFromDname.wireOctetLength} / 255 octets
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -738,6 +768,38 @@ export function GraphInspector({
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 font-mono text-[11px] space-y-1">
                   <div>From: {selection.edge.cnameEdge.fromName}</div>
                   <div>Target: {selection.edge.cnameEdge.toName}</div>
+                </div>
+              </div>
+            )}
+
+            {selection.edge.dnameEdge && (
+              <div data-testid="inspector-dname-edge-box" className="space-y-2 text-xs">
+                <div className="flex items-center gap-1.5 text-fuchsia-600 dark:text-fuchsia-400 font-medium">
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  RFC 6672 DNAME Subtree Redirection ({selection.edge.dnameEdge.qtypeName} query)
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 font-mono text-[11px] space-y-1">
+                  <div>DNAME Owner: *.{selection.edge.dnameEdge.dnameOwner}</div>
+                  <div>DNAME Target: *.{selection.edge.dnameEdge.dnameTarget}</div>
+                  <div>Queried Descendant: {selection.edge.dnameEdge.queriedName}</div>
+                  <div>
+                    Prefix Labels: {selection.edge.dnameEdge.prefixLabels.join('.')}
+                  </div>
+                  <div className="break-all">
+                    Substituted Target: {selection.edge.dnameEdge.synthesizedTarget}
+                  </div>
+                  <div
+                    className={
+                      selection.edge.dnameEdge.overflowsWireLimit
+                        ? 'text-rose-600 dark:text-rose-400 font-bold'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }
+                  >
+                    Wire Length: {selection.edge.dnameEdge.wireOctetLength} / 255 octets
+                    {selection.edge.dnameEdge.overflowsWireLimit
+                      ? ' (RCODE 6 YXDOMAIN OVERFLOW)'
+                      : ' ✓'}
+                  </div>
                 </div>
               </div>
             )}

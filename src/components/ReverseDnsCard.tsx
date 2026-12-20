@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { displayFqdn } from '../dns/encoding';
 import type { ReverseDnsAnalysis } from '../dns/types';
+import { HostnameBadge } from './HostnameBadge';
 import { IpHoverBadge, RpkiStatusBadge } from './IpHoverBadge';
 import { StatusBadge } from './StatusBadge';
 
@@ -119,8 +120,36 @@ export function ReverseDnsCard({
               </span>
             )}
             {reverseDns.isRfc2317ClasslessDelegation && (
-              <span className="rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold">
-                RFC 2317 Classless CNAME ({reverseDns.cnameChain.map(displayFqdn).join(' → ')})
+              <span
+                data-testid="rdns-rfc2317-badge"
+                className="inline-flex flex-wrap items-center gap-1 rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 px-2 py-0.5 font-mono text-[10px] font-semibold"
+              >
+                {reverseDns.delegationMechanism === 'dname' && reverseDns.dnameDelegation ? (
+                  <>
+                    <span>
+                      RFC 6672 / 2317 DNAME rDNS (*.{displayFqdn(reverseDns.dnameDelegation.dnameOwner)}{' '}
+                      → *.
+                    </span>
+                    <HostnameBadge
+                      hostname={reverseDns.dnameDelegation.dnameTarget}
+                      queryTypes={['PTR']}
+                    />
+                    <span>)</span>
+                  </>
+                ) : reverseDns.delegationMechanism === 'direct-rfc2317' ? (
+                  <span>RFC 2317 Classless IN-ADDR.ARPA ({reverseDns.displayArpa})</span>
+                ) : (
+                  <>
+                    <span>RFC 2317 Classless CNAME (</span>
+                    {reverseDns.cnameChain.map((hop, idx) => (
+                      <span key={hop}>
+                        <HostnameBadge hostname={hop} queryTypes={['PTR']} />
+                        {idx < reverseDns.cnameChain.length - 1 ? ' → ' : ''}
+                      </span>
+                    ))}
+                    <span>)</span>
+                  </>
+                )}
               </span>
             )}
             {!reverseDns.isPublic && reverseDns.specialRangeNote && (

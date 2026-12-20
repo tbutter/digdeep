@@ -248,9 +248,10 @@ function formatRecordCanonicalValue(rec: DnsRecord): string {
       return grps ? formatCanonicalIpv6(grps) : rec.rdataText.trim().toLowerCase();
     }
     case RR_TYPES.CNAME:
+    case RR_TYPES.DNAME:
     case RR_TYPES.NS:
     case RR_TYPES.PTR:
-      return rec.parsed.kind === 'GENERIC' && rec.parsed.target
+      return (rec.parsed.kind === 'GENERIC' || rec.parsed.kind === 'DNAME') && rec.parsed.target
         ? displayFqdn(rec.parsed.target)
         : displayFqdn(rec.rdataText);
     case RR_TYPES.MX:

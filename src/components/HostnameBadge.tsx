@@ -9,7 +9,12 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { DEFAULT_DOH_ENDPOINT } from '../dns/constants';
-import { displayFqdn, normalizeFqdn, splitPresentationLabels } from '../dns/encoding';
+import {
+  displayFqdn,
+  isRfc2317ClasslessDnsName,
+  normalizeFqdn,
+  splitPresentationLabels,
+} from '../dns/encoding';
 import { parseReverseIpInput } from '../dns/ipUtils';
 import type { AnalysisMode } from '../dns/types';
 import { buildDeepLinkSearch } from '../urlState';
@@ -77,6 +82,8 @@ export function parseHostnameToken(rawInput: string): ParsedHostnameToken | null
   // Strip optional SPF dual-CIDR suffix (e.g. a:mail.example.com/24/56)
   cleaned = cleaned.replace(/\/\d{1,3}(?:\/\d{1,3})?$/, '').trim();
 
+  const isRfc2317SlashDomain = isRfc2317ClasslessDnsName(cleaned);
+
   if (
     !cleaned ||
     cleaned === '.' ||
@@ -84,7 +91,7 @@ export function parseHostnameToken(rawInput: string): ParsedHostnameToken | null
     cleaned.includes('@') ||
     cleaned.includes('*') ||
     cleaned.includes('%') ||
-    cleaned.includes('/') ||
+    (cleaned.includes('/') && !isRfc2317SlashDomain) ||
     cleaned.includes(':')
   ) {
     return null;
@@ -111,7 +118,10 @@ export function parseHostnameToken(rawInput: string): ParsedHostnameToken | null
     if (label.length === 0 || label.length > 63) {
       return null;
     }
-    if (!/^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/i.test(label)) {
+    const validStdLabel = /^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/i.test(label);
+    const validRfc2317Label =
+      isRfc2317SlashDomain && /^\d{1,3}(?:-\d{1,3})?\/\d{1,3}$/.test(label);
+    if (!validStdLabel && !validRfc2317Label) {
       return null;
     }
   }
@@ -141,6 +151,9 @@ export function inferDefaultQueryTypesForHostname(displayHostname: string): stri
   }
   if (/^_\d+\._(?:tcp|udp|sctp)\./.test(low)) {
     return ['TLSA'];
+  }
+  if (low.endsWith('.in-addr.arpa') || low.endsWith('.ip6.arpa')) {
+    return ['PTR'];
   }
   return ['A', 'AAAA'];
 }

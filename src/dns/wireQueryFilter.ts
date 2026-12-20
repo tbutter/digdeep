@@ -370,6 +370,14 @@ export function findGraphSelectionWireQuery(
         { preferCd: true }
       );
     }
+    if (e.dnameEdge) {
+      return findWireQueryByOwnerAndType(
+        queries,
+        e.dnameEdge.queriedName,
+        e.dnameEdge.qtypeName,
+        { preferCd: true }
+      );
+    }
     if (e.proof) {
       return findWireQueryByOwnerAndType(queries, e.proof.qname, e.proof.qtype ?? 'DS', {
         preferCd: true,

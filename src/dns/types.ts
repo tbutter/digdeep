@@ -316,6 +316,11 @@ export interface OpenpgpkeyRdata {
   byteLength: number;
 }
 
+export interface DnameRdata {
+  kind: 'DNAME';
+  target: string;
+}
+
 export interface GenericRdata {
   kind: 'GENERIC';
   target?: string;
@@ -339,6 +344,7 @@ export type ParsedRdata =
   | SshfpRdata
   | ZonemdRdata
   | OpenpgpkeyRdata
+  | DnameRdata
   | GenericRdata;
 
 export interface DnsRecord {
@@ -435,7 +441,7 @@ export interface NsecProofItem {
 }
 
 export interface NegativeProofVerification {
-  kind: 'NXDOMAIN' | 'NODATA' | 'INSECURE_DELEGATION' | 'WILDCARD';
+  kind: 'NXDOMAIN' | 'NODATA' | 'YXDOMAIN' | 'INSECURE_DELEGATION' | 'WILDCARD';
   qname: string;
   qtype?: string;
   protocol: 'NSEC' | 'NSEC3' | 'NONE';
@@ -491,6 +497,15 @@ export interface AnalyzedRrset {
   isQueryTarget: boolean;
   status: ValidationStatus;
   statusReason: string;
+  /** Present when this CNAME RRset was server-synthesized from a covering RFC 6672 DNAME RRset */
+  synthesizedFromDname?: {
+    dnameRrsetId: string;
+    dnameOwner: string;
+    dnameTarget: string;
+    prefixLabels: string[];
+    wireOctetLength: number;
+    ttlExceedsDname?: boolean;
+  };
 }
 
 export interface NegativeNode {
@@ -498,7 +513,7 @@ export interface NegativeNode {
   zone: string;
   qname: string;
   qtypeName: string;
-  kind: 'NXDOMAIN' | 'NODATA';
+  kind: 'NXDOMAIN' | 'NODATA' | 'YXDOMAIN';
   proof: NegativeProofVerification;
   coveringRrsetIds: string[];
   status: ValidationStatus;
@@ -782,6 +797,26 @@ export interface CnameEdge {
   fromRrsetId: string;
   fromName: string;
   toName: string;
+  toRrsetId?: string;
+  toNegativeNodeId?: string;
+  qtypeName: string;
+  /** Set when this CNAME hop was synthesized from an RFC 6672 DNAME RRset */
+  synthesizedByDnameRrsetId?: string;
+  /** True when the response carried only the DNAME RRset (no explicit synthesized CNAME RRset) */
+  isDnameDirect?: boolean;
+}
+
+export interface DnameEdge {
+  id: string;
+  dnameRrsetId: string;
+  dnameOwner: string;
+  dnameTarget: string;
+  queriedName: string;
+  prefixLabels: string[];
+  synthesizedTarget: string;
+  wireOctetLength: number;
+  overflowsWireLimit: boolean;
+  synthesizedCnameRrsetId?: string;
   toRrsetId?: string;
   toNegativeNodeId?: string;
   qtypeName: string;
@@ -1305,6 +1340,11 @@ export interface ReverseDnsAnalysis {
   ptrNegativeNodeId?: string;
   cnameChain: string[];
   isRfc2317ClasslessDelegation: boolean;
+  delegationMechanism?: 'cname' | 'dname' | 'direct-rfc2317';
+  dnameDelegation?: {
+    dnameOwner: string;
+    dnameTarget: string;
+  };
   targets: ReversePtrTargetEntry[];
   fcrdnsStatus: 'valid' | 'partial' | 'ptr-mismatch' | 'no-ptr' | 'temperror' | 'not-applicable';
   fcrdnsSummary: string;
@@ -1891,6 +1931,8 @@ export interface AnalysisSnapshot {
   resolverVerdict?: ResolverVerdict;
   zones: ZoneAnalysis[];
   cnameEdges: CnameEdge[];
+  /** RFC 6672 DNAME subtree redirection & synthesis edges */
+  dnameEdges?: DnameEdge[];
   findings: AuditFinding[];
   queries: DohQueryLog[];
   trustAnchorsUsed: TrustAnchor[];

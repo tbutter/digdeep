@@ -7,7 +7,7 @@ import {
 } from './constants';
 import { parseEmailDaneInput } from './emailDane';
 import { extractEmailHeaderQuickSummary } from './emailHeaderVerifier';
-import { displayFqdn, normalizeFqdn } from './encoding';
+import { displayFqdn, isRfc2317ClasslessDnsName, normalizeFqdn } from './encoding';
 import { parseReverseIpInput, stripIpEndpointWrappers } from './ipUtils';
 import type { AnalysisMode, AnalysisSnapshot } from './types';
 import {
@@ -663,11 +663,20 @@ export function parseOmniboxInput(
         .split(/[/?#]/)[0];
     }
   } else if (!working.includes('\\')) {
-    if (working.startsWith('//') && working.length > 2) {
+    const hadLeadingDoubleSlash = working.startsWith('//') && working.length > 2;
+    if (hadLeadingDoubleSlash) {
       hadUrlWrapper = true;
       working = working.slice(2);
     }
-    if (/[/?#]/.test(working)) {
+    const preQuery = working.split(/[?#]/)[0] ?? working;
+    const isRfc2317SlashName =
+      !hadLeadingDoubleSlash && isRfc2317ClasslessDnsName(preQuery);
+    if (isRfc2317SlashName) {
+      if (/[?#]/.test(working)) {
+        hadUrlWrapper = true;
+        working = preQuery;
+      }
+    } else if (/[/?#]/.test(working)) {
       hadUrlWrapper = true;
       working = working.split(/[/?#]/)[0];
     }

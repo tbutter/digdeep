@@ -813,7 +813,7 @@ function parseRecordRdata(
     return {
       canonicalRdata: lowercaseWireName(decoded.uncompressedWire),
       rdataText: target,
-      parsed: { kind: 'GENERIC', target },
+      parsed: rrtype === RR_TYPES.DNAME ? { kind: 'DNAME', target } : { kind: 'GENERIC', target },
     };
   }
 

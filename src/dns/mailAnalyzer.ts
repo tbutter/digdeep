@@ -18,6 +18,10 @@ import {
 import { DohSession } from './doh';
 import { deriveEmailDaneTargets, parseEmailDaneInput } from './emailDane';
 import {
+  extractCnameTarget,
+  findBestMatchingDnameInRecords,
+} from './dname';
+import {
   base64ToBytes,
   displayFqdn,
   normalizeFqdn,
@@ -2382,12 +2386,21 @@ function resolveCnameChainInLogs(
     const log =
       findLog(logs, cur, qtype, true) ??
       findLog(logs, cur, qtype, false) ??
-      logs.find((l) => l.packet.answers.some((r) => r.name === cur && r.type === RR_TYPES.CNAME));
+      logs.find(
+        (l) =>
+          l.packet.answers.some((r) => r.name === cur && r.type === RR_TYPES.CNAME) ||
+          findBestMatchingDnameInRecords(l.packet.answers, cur) !== null
+      );
     if (!log) break;
     const cnameRec = log.packet.answers.find((r) => r.name === cur && r.type === RR_TYPES.CNAME);
-    if (!cnameRec || cnameRec.parsed.kind !== 'GENERIC' || !cnameRec.parsed.target) break;
-    const next = normalizeFqdn(cnameRec.parsed.target);
-    if (seen.has(next)) break;
+    let next: string | null = cnameRec ? extractCnameTarget(cnameRec) : null;
+    if (!next) {
+      const dnameMatch = findBestMatchingDnameInRecords(log.packet.answers, cur);
+      if (dnameMatch && !dnameMatch.substitution.overflowsWireLimit) {
+        next = dnameMatch.substitution.synthesizedTarget;
+      }
+    }
+    if (!next || seen.has(next)) break;
     seen.add(next);
     chain.push(next);
     cur = next;
@@ -6553,11 +6566,32 @@ export async function runMailAnalysis(
         Promise.all(dnsblCandidateIps.map((item) => queryDnsblForIp(session, item.ip))),
       ]);
 
+      // Chase 1-hop RFC 2317 CNAME / RFC 6672 DNAME reverse delegations if the initial PTR packet did not include the terminal PTR
+      const followUpPtrLogs = await Promise.all(
+        ptrLogs.map(async ({ item, log }) => {
+          if (!log || log.packet.answers.some((a) => a.type === RR_TYPES.PTR)) {
+            return { item, log };
+          }
+          const chased = resolveCnameChainInLogs([log], item.ptrQname, RR_TYPES.PTR);
+          if (chased.finalOwner !== normalizeFqdn(item.ptrQname)) {
+            const targetPtrLog = await session
+              .query(chased.finalOwner, RR_TYPES.PTR, {
+                cd: false,
+                doBit: true,
+                purpose: `MX rDNS lookup (${chased.finalOwner} PTR)`,
+              })
+              .catch(() => undefined);
+            if (targetPtrLog) return { item, log: targetPtrLog };
+          }
+          return { item, log };
+        })
+      );
+
       // Verify Forward-Confirmed Reverse DNS (FCrDNS): query A/AAAA for any PTR target hostname not already in logs
       const fcrdnsForwardTasks: Promise<unknown>[] = [];
       const currentLogs = session.getLogs();
       const queuedFwd = new Set<string>();
-      for (const { item, log } of ptrLogs) {
+      for (const { item, log } of followUpPtrLogs) {
         if (!log) continue;
         const rrType = item.family === 6 ? RR_TYPES.AAAA : RR_TYPES.A;
         const rrTypeName = item.family === 6 ? 'AAAA' : 'A';

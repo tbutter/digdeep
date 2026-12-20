@@ -57,11 +57,19 @@ import { WireSideDrawer } from './WireSideDrawer';
 
 function getEdgeColor(edge: GraphEdge): string {
   if (edge.kind === 'cname') return edge.status === 'bogus' ? '#f43f5e' : '#8b5cf6';
+  if (edge.kind === 'dname') {
+    if (edge.status === 'bogus') return '#f43f5e';
+    if (edge.status === 'warning') return '#f59e0b';
+    return '#d946ef';
+  }
   return STATUS_META[edge.status].svgStroke;
 }
 
 function getMarkerId(edge: GraphEdge): string {
   if (edge.kind === 'cname' && edge.status !== 'bogus') return 'arrow-cname';
+  if (edge.kind === 'dname' && edge.status !== 'bogus' && edge.status !== 'warning') {
+    return 'arrow-dname';
+  }
   return `arrow-${edge.status}`;
 }
 
@@ -78,7 +86,7 @@ function buildEdgePath(edge: GraphEdge): { d: string; labelX: number; labelY: nu
     };
   }
 
-  if (edge.kind === 'cname' && Math.abs(edge.fromX - edge.toX) > 120) {
+  if ((edge.kind === 'cname' || edge.kind === 'dname') && Math.abs(edge.fromX - edge.toX) > 120) {
     // Horizontal/cross-branch CNAME arc
     const dx = (edge.toX - edge.fromX) * 0.45;
     const midX = (edge.fromX + edge.toX) / 2;
@@ -1316,10 +1324,16 @@ export function ChainGraphView({
                         style={{ backgroundColor: STATUS_META[item.status].svgStroke }}
                       />
                       <span>{item.label}</span>
-                      {item.isCnameBranch && (
-                        <span className="rounded bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1 py-0 text-[9px] font-semibold">
-                          CNAME
+                      {item.isDnameBranch ? (
+                        <span className="rounded bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 px-1 py-0 text-[9px] font-semibold">
+                          DNAME
                         </span>
+                      ) : (
+                        item.isCnameBranch && (
+                          <span className="rounded bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1 py-0 text-[9px] font-semibold">
+                            CNAME
+                          </span>
+                        )
                       )}
                     </button>
                   </div>
@@ -1427,6 +1441,15 @@ export function ChainGraphView({
                     </span>
                   </div>
                 </div>
+                <div className="flex items-start gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full mt-1 shrink-0 bg-fuchsia-500" />
+                  <div>
+                    <span className="font-mono font-semibold text-[11px]">DNAME SUBTREE:</span>{' '}
+                    <span className="text-slate-600 dark:text-slate-400">
+                      RFC 6672 subtree redirection &amp; synthesized CNAME authentication
+                    </span>
+                  </div>
+                </div>
                 <div className="text-[11px] text-slate-500 pt-1">
                   Double-ring capsules denote SEP / KSK / Trust Anchor keys. Hover or click any
                   node or edge to spotlight its full cryptographic lineage up to the Trust Anchor.
@@ -1474,6 +1497,17 @@ export function ChainGraphView({
                 orient="auto-start-reverse"
               >
                 <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8b5cf6" />
+              </marker>
+              <marker
+                id="arrow-dname"
+                viewBox="0 0 10 10"
+                refX="8.5"
+                refY="5"
+                markerWidth="6.5"
+                markerHeight="6.5"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d946ef" />
               </marker>
             </defs>
 
@@ -1580,6 +1614,7 @@ export function ChainGraphView({
                 const showInlineTag =
                   edge.kind === 'ds' ||
                   edge.kind === 'cname' ||
+                  edge.kind === 'dname' ||
                   edge.kind === 'insecure-delegation' ||
                   isSelected ||
                   hoveredId === edge.id ||
@@ -1625,7 +1660,7 @@ export function ChainGraphView({
                           ? 3.2
                           : inLineage
                             ? 2.65
-                            : edge.kind === 'ds' || edge.kind === 'cname'
+                            : edge.kind === 'ds' || edge.kind === 'cname' || edge.kind === 'dname'
                               ? 2.4
                               : 1.75
                       }

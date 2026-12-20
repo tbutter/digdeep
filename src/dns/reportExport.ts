@@ -517,6 +517,16 @@ export function formatSnapshotMarkdownReport(
     }
     lines.push('');
 
+    if (snapshot.dnameEdges && snapshot.dnameEdges.length > 0) {
+      const dnameText = snapshot.dnameEdges
+        .map(
+          (de) =>
+            `\`*.${de.dnameOwner}\` → \`*.${de.dnameTarget}\` (${escapeInlineCode(de.queriedName)} → ${escapeInlineCode(de.synthesizedTarget)}, ${de.wireOctetLength}B${de.overflowsWireLimit ? ' YXDOMAIN' : ''})`
+        )
+        .join(', ');
+      lines.push(`**RFC 6672 DNAME Subtree Redirection:** ${dnameText}`);
+      lines.push('');
+    }
     if (snapshot.cnameEdges.length > 0) {
       const chainText = snapshot.cnameEdges
         .map((e) => `${escapeInlineCode(e.fromName)} → ${escapeInlineCode(e.toName)}`)

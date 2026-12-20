@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -955,6 +956,87 @@ export function ZonesPanel({
                 </div>
               )}
             </div>
+
+            {/* RFC 6672 DNAME Subtree Redirections & Server-Synthesized CNAMEs */}
+            {zone.rrsets.some(
+              (r) => r.typeName === 'DNAME' || Boolean(r.synthesizedFromDname)
+            ) && (
+              <div
+                data-testid="zone-dname-section"
+                className="rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/5 p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-fuchsia-700 dark:text-fuchsia-300">
+                    <ArrowRight className="w-3.5 h-3.5" />
+                    DNAME Subtree Redirection (RFC 6672)
+                  </div>
+                  <span className="rounded px-2 py-0.5 font-mono text-[10px] font-semibold bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/30">
+                    TYPE 39 · SUBTREE ALIAS
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {zone.rrsets
+                    .filter((r) => r.typeName === 'DNAME')
+                    .map((dnameRr) => {
+                      const target = dnameRr.records[0]?.rdataText ?? '.';
+                      return (
+                        <div
+                          key={dnameRr.id}
+                          data-testid="zone-dname-rule-row"
+                          className="rounded border border-fuchsia-500/20 bg-white/80 dark:bg-slate-900/80 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="rounded bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 px-1.5 py-0.5 text-[10px] font-bold">
+                              DNAME
+                            </span>
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              *.{displayFqdn(dnameRr.name)}
+                            </span>
+                            <ArrowRight className="w-3 h-3 text-fuchsia-500 shrink-0" />
+                            <span className="text-cyan-700 dark:text-cyan-300">
+                              *.<HostnameBadge hostname={target} />
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              TTL {dnameRr.ttl}s
+                            </span>
+                          </div>
+                          <StatusBadge status={dnameRr.status} size="xs" />
+                        </div>
+                      );
+                    })}
+                  {zone.rrsets
+                    .filter((r) => Boolean(r.synthesizedFromDname))
+                    .map((synthRr) => {
+                      const meta = synthRr.synthesizedFromDname!;
+                      const target = synthRr.records[0]?.rdataText ?? '.';
+                      return (
+                        <div
+                          key={synthRr.id}
+                          data-testid="zone-dname-synth-row"
+                          className="rounded border border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-950/60 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0 break-all">
+                            <span className="rounded bg-violet-500/15 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 text-[10px] font-bold">
+                              SYNTH CNAME
+                            </span>
+                            <span className="text-slate-800 dark:text-slate-200">
+                              {displayFqdn(synthRr.name)}
+                            </span>
+                            <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span className="text-cyan-700 dark:text-cyan-300">
+                              <HostnameBadge hostname={target} />
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              ({meta.wireOctetLength}/255B · RFC 6672 §5.3)
+                            </span>
+                          </div>
+                          <StatusBadge status={synthRr.status} size="xs" />
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
 
             {/* CDS / CDNSKEY Automated Rollover Sync (RFC 7344 / RFC 8078) */}
             {zone.cdsRollover?.present && (
