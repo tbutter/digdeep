@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpRight,
+  Binary,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   Globe,
   KeyRound,
   Layers,
+  LayoutList,
   Lock,
   Network,
   RefreshCw,
@@ -18,6 +20,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Table2,
   Terminal,
 } from 'lucide-react';
 import { displayFqdn } from '../dns/encoding';
@@ -518,8 +521,22 @@ export function WebAnalysisView({
   const [collapsedSections, setCollapsedSections] = useState<
     Partial<Record<WebSectionId, boolean>>
   >({});
+  const [ctMobileLayout, setCtMobileLayout] = useState<'cards' | 'table'>('cards');
 
   if (!web) return null;
+
+  const effectiveCaaHop =
+    web.caa.hops.find((h) => h.isEffectivePolicySource) ??
+    web.caa.hops.find((h) => h.records.length > 0) ??
+    web.caa.hops[0];
+  const effectiveCaaWireQuery =
+    onInspectWireQuery && effectiveCaaHop
+      ? findWireQueryByGraphTargetId(effectiveCaaHop.rrsetId, snapshot) ??
+        findWireQueryByOwnerAndType(snapshot.queries, effectiveCaaHop.name, 'CAA')
+      : undefined;
+  const webTlsaWireQuery = onInspectWireQuery
+    ? findWireQueryByOwnerAndType(snapshot.queries, web.webDane.qname, 'TLSA')
+    : undefined;
 
   const httpsMeta = getHttpsBadgeMeta(web.httpsStatus);
   const caaMeta = getCaaBadgeMeta(web.caa.status);
@@ -764,7 +781,7 @@ export function WebAnalysisView({
         data-testid="web-section-jump-bar"
         className="sticky top-2 md:static z-20 rounded-xl border border-slate-200/90 dark:border-slate-800/90 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm px-3 py-2 shadow-sm flex items-center justify-between gap-2"
       >
-        <div className="flex items-center gap-1.5 overflow-x-auto min-w-0">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 shrink-0 mr-0.5 hidden sm:inline">
             Jump:
           </span>
@@ -837,23 +854,23 @@ export function WebAnalysisView({
               </span>
             )}
             {web.ipv4Addresses.length > 0 && (
-              <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5">
-                A:{' '}
+              <span className="inline-flex flex-wrap items-center gap-1 max-w-full rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 break-all">
+                <span>A:</span>
                 {web.ipv4Addresses.map((ip, idx) => (
                   <span key={ip}>
                     <IpHoverBadge ip={ip} />
-                    {idx < web.ipv4Addresses.length - 1 ? ', ' : ''}
+                    {idx < web.ipv4Addresses.length - 1 ? ',' : ''}
                   </span>
                 ))}
               </span>
             )}
             {web.ipv6Addresses.length > 0 && (
-              <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5">
-                AAAA:{' '}
+              <span className="inline-flex flex-wrap items-center gap-1 max-w-full rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 break-all">
+                <span>AAAA:</span>
                 {web.ipv6Addresses.map((ip, idx) => (
                   <span key={ip}>
                     <IpHoverBadge ip={ip} />
-                    {idx < web.ipv6Addresses.length - 1 ? ', ' : ''}
+                    {idx < web.ipv6Addresses.length - 1 ? ',' : ''}
                   </span>
                 ))}
               </span>
@@ -1316,62 +1333,106 @@ export function WebAnalysisView({
             </div>
           )}
 
-          {/* Recent CT Log Certificates List */}
+          {/* Recent CT Log Certificates Table (>= md) & Stacked Mobile Cards (< md) */}
           {ct.certificates.length > 0 && (
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   Recent CT Log Certificates ({ct.certificates.length}):
                 </span>
-                {ct.certificates.length > 5 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAllCtCerts((v) => !v)}
-                    className="text-xs font-medium text-cyan-700 dark:text-cyan-300 hover:underline cursor-pointer"
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    data-testid="ct-certs-mobile-view-toggle"
+                    role="group"
+                    aria-label="CT Log Certificates mobile layout"
+                    className="md:hidden inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-950 p-0.5 text-[11px] font-medium"
                   >
-                    {showAllCtCerts
-                      ? 'Show fewer'
-                      : `Show all ${ct.certificates.length} certificates`}
-                  </button>
-                )}
+                    <button
+                      type="button"
+                      data-testid="ct-certs-view-cards"
+                      aria-pressed={ctMobileLayout === 'cards'}
+                      onClick={() => setCtMobileLayout('cards')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                        ctMobileLayout === 'cards'
+                          ? 'bg-cyan-500 text-slate-950 font-semibold shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <LayoutList className="w-3 h-3" />
+                      <span>Cards</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="ct-certs-view-table"
+                      aria-pressed={ctMobileLayout === 'table'}
+                      onClick={() => setCtMobileLayout('table')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                        ctMobileLayout === 'table'
+                          ? 'bg-cyan-500 text-slate-950 font-semibold shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <Table2 className="w-3 h-3" />
+                      <span>Table</span>
+                    </button>
+                  </div>
+                  {ct.certificates.length > 5 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllCtCerts((v) => !v)}
+                      className="text-xs font-medium text-cyan-700 dark:text-cyan-300 hover:underline cursor-pointer"
+                    >
+                      {showAllCtCerts
+                        ? 'Show fewer'
+                        : `Show all ${ct.certificates.length} certificates`}
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="space-y-1.5">
+
+              {/* Mobile Stacked CT Certificate Cards (< md) */}
+              <div
+                data-testid="ct-certs-mobile-cards"
+                className={ctMobileLayout === 'cards' ? 'md:hidden space-y-2' : 'hidden'}
+              >
                 {(showAllCtCerts ? ct.certificates : ct.certificates.slice(0, 5)).map((cert) => {
                   const verdictMeta = getCtCertVerdictMeta(cert.caaAuthorized);
                   const sanPreview = cert.dnsNames.slice(0, 5);
                   const extraSanCount = Math.max(0, cert.dnsNames.length - sanPreview.length);
+                  const certWireTarget = cert.matchesTlsa
+                    ? (webTlsaWireQuery ?? effectiveCaaWireQuery)
+                    : effectiveCaaWireQuery;
+                  const certWireLabel =
+                    cert.matchesTlsa && webTlsaWireQuery ? 'TLSA Wire' : 'CAA Wire';
+                  const isCertWireActive = Boolean(
+                    activeWireQueryId && certWireTarget?.id === activeWireQueryId
+                  );
+
                   return (
                     <div
                       key={cert.id}
-                      className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-2.5 text-xs space-y-1.5"
+                      data-testid="ct-cert-mobile-card"
+                      data-wire-active={isCertWireActive ? 'true' : undefined}
+                      className={`rounded-xl border p-3 text-xs space-y-2 min-w-0 transition-colors ${
+                        isCertWireActive
+                          ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60'
+                      }`}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-slate-800 dark:text-slate-100">
-                            {cert.issuerFriendlyName}
-                          </span>
-                          {cert.mappedCaaDomains.length > 0 && (
-                            <span className="font-mono text-[11px] text-cyan-700 dark:text-cyan-300">
-                              ({cert.mappedCaaDomains[0]})
-                            </span>
-                          )}
-                          <span
-                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                              cert.revoked
-                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                                : cert.isExpired
-                                  ? 'bg-slate-200 dark:bg-slate-800 text-slate-500'
-                                  : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            }`}
-                          >
-                            {cert.revoked ? 'REVOKED' : cert.isExpired ? 'EXPIRED' : 'ACTIVE'}
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-500">
-                            {cert.notBefore.slice(0, 10)} → {cert.notAfter.slice(0, 10)}
-                          </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      {/* Top Status & CAA/DANE Verdict Badges */}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            cert.revoked
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : cert.isExpired
+                                ? 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          {cert.revoked ? 'REVOKED' : cert.isExpired ? 'EXPIRED' : 'ACTIVE'}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
                           {cert.matchesTlsa && (
                             <span
                               className="rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 px-2 py-0.5 font-mono text-[10px] font-bold"
@@ -1395,23 +1456,206 @@ export function WebAnalysisView({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                        <span className="text-slate-400">SANs:</span>
+                      {/* Issuer & Validity Window */}
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="font-semibold text-slate-800 dark:text-slate-100 break-words">
+                            {cert.issuerFriendlyName}
+                          </span>
+                          {cert.mappedCaaDomains.length > 0 && (
+                            <span className="rounded bg-cyan-500/10 border border-cyan-500/25 px-1.5 py-0.2 font-mono text-[10.5px] text-cyan-700 dark:text-cyan-300">
+                              {cert.mappedCaaDomains[0]}
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500">
+                          Valid: {cert.notBefore.slice(0, 10)} → {cert.notAfter.slice(0, 10)}
+                        </div>
+                      </div>
+
+                      {/* Wrapped SAN Hostname Pills */}
+                      <div className="flex flex-wrap items-center gap-1 font-mono text-[11px] text-slate-600 dark:text-slate-300 min-w-0">
+                        <span className="text-slate-400 font-sans text-[10px] uppercase font-semibold mr-0.5">
+                          SANs:
+                        </span>
                         {sanPreview.map((s) => (
                           <span
                             key={s}
-                            className="rounded bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-1.5 py-0.5"
+                            className="rounded bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-1.5 py-0.5 break-all max-w-full"
                           >
-                            {s}
+                            <HostnameBadge hostname={s} mode="web" />
                           </span>
                         ))}
                         {extraSanCount > 0 && (
                           <span className="text-slate-400">+{extraSanCount} more</span>
                         )}
                       </div>
+
+                      {/* 1-Tap CAA / TLSA Wire & Hex Dissector Footer */}
+                      {certWireTarget && onInspectWireQuery && (
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
+                          <button
+                            type="button"
+                            data-testid="ct-mobile-wire-btn"
+                            onClick={() => onInspectWireQuery(certWireTarget.id, 'dig')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-cyan-700 dark:text-cyan-300 cursor-pointer"
+                          >
+                            <Terminal className="w-3 h-3" />
+                            <span>{certWireLabel}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="ct-mobile-hex-btn"
+                            onClick={() => onInspectWireQuery(certWireTarget.id, 'hex-resp')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                          >
+                            <Binary className="w-3 h-3" />
+                            <span>Hex</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Desktop Multi-Column CT Log Table (>= md, or Mobile when Table view is selected) */}
+              <div
+                data-testid="ct-certs-desktop-table"
+                className={
+                  ctMobileLayout === 'table'
+                    ? 'block overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800'
+                    : 'hidden md:block overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800'
+                }
+              >
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <th className="py-2.5 px-3">Certificate Authority &amp; CAA Domain</th>
+                      <th className="py-2.5 px-3">Status &amp; Validity</th>
+                      <th className="py-2.5 px-3">Subject Alternative Names (SANs)</th>
+                      <th className="py-2.5 px-3 text-right">CAA / DANE Cross-Check</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+                    {(showAllCtCerts ? ct.certificates : ct.certificates.slice(0, 5)).map(
+                      (cert) => {
+                        const verdictMeta = getCtCertVerdictMeta(cert.caaAuthorized);
+                        const sanPreview = cert.dnsNames.slice(0, 5);
+                        const extraSanCount = Math.max(0, cert.dnsNames.length - sanPreview.length);
+                        const certWireTarget = cert.matchesTlsa
+                          ? (webTlsaWireQuery ?? effectiveCaaWireQuery)
+                          : effectiveCaaWireQuery;
+                        const certWireLabel =
+                          cert.matchesTlsa && webTlsaWireQuery ? 'TLSA' : 'CAA';
+
+                        return (
+                          <tr
+                            key={cert.id}
+                            className="hover:bg-slate-50/80 dark:hover:bg-slate-950/40 transition-colors"
+                          >
+                            <td className="py-2.5 px-3 align-top">
+                              <div className="font-semibold text-slate-800 dark:text-slate-100">
+                                {cert.issuerFriendlyName}
+                              </div>
+                              {cert.mappedCaaDomains.length > 0 && (
+                                <div className="font-mono text-[11px] text-cyan-700 dark:text-cyan-300">
+                                  ({cert.mappedCaaDomains[0]})
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-2.5 px-3 align-top font-mono whitespace-nowrap">
+                              <div>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    cert.revoked
+                                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                      : cert.isExpired
+                                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  {cert.revoked ? 'REVOKED' : cert.isExpired ? 'EXPIRED' : 'ACTIVE'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-1">
+                                {cert.notBefore.slice(0, 10)} → {cert.notAfter.slice(0, 10)}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-3 align-top max-w-[340px]">
+                              <div className="flex flex-wrap items-center gap-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                                {sanPreview.map((s) => (
+                                  <span
+                                    key={s}
+                                    className="rounded bg-slate-50 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-1.5 py-0.5 break-all"
+                                  >
+                                    <HostnameBadge hostname={s} mode="web" />
+                                  </span>
+                                ))}
+                                {extraSanCount > 0 && (
+                                  <span className="text-slate-400">+{extraSanCount} more</span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-3 align-top text-right">
+                              <div className="flex flex-col items-end gap-1">
+                                <div className="flex flex-wrap justify-end items-center gap-1.5">
+                                  {cert.matchesTlsa && (
+                                    <span
+                                      className="rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 px-2 py-0.5 font-mono text-[10px] font-bold"
+                                      title={cert.matchedTlsaSummary}
+                                    >
+                                      Matches _443._tcp TLSA ✓
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${verdictMeta.cls}`}
+                                    title={cert.caaNote}
+                                  >
+                                    {verdictMeta.label}
+                                    {cert.effectiveCaaOwners &&
+                                    cert.effectiveCaaOwners.some(
+                                      (o) => o.toLowerCase() !== web.displayDomain.toLowerCase()
+                                    )
+                                      ? ` (${cert.effectiveCaaOwners.join(', ')})`
+                                      : ''}
+                                  </span>
+                                </div>
+                                {certWireTarget && onInspectWireQuery && (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectWireQuery(certWireTarget.id, 'dig')}
+                                      title={`Inspect ${certWireLabel} DNS wire packet in dig format`}
+                                      className="inline-flex items-center gap-0.5 rounded border border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300 cursor-pointer"
+                                    >
+                                      <Terminal className="w-2.5 h-2.5" />
+                                      <span>{certWireLabel}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onInspectWireQuery(certWireTarget.id, 'hex-resp')
+                                      }
+                                      title={`Dissect ${certWireLabel} DNS wire bytes`}
+                                      className="inline-flex items-center gap-0.5 rounded border border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                                    >
+                                      <Binary className="w-2.5 h-2.5" />
+                                      <span>Hex</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}

@@ -317,7 +317,7 @@ describe('UI Component Rendering on Real 1.1.1.1 Snapshots', () => {
     expect(indexCss).toContain('env(safe-area-inset-bottom');
 
     const swCode = fs.readFileSync(new URL('../../../public/sw.js', import.meta.url), 'utf8') as string;
-    expect(swCode).toContain('digdeep-shell-v48');
+    expect(swCode).toContain('digdeep-shell-v49');
     expect(swCode).toContain('application/dns-message');
 
     // Verify App renders offline badge, clear button, and synchronized PSL overlay when navigator.onLine is false
@@ -5969,6 +5969,605 @@ describe('UI Component Rendering on Real 1.1.1.1 Snapshots', () => {
       }
     },
     20000
+  );
+
+  it(
+    'renders < md mobile stacked cards, Cards/Table toggles, and 1-tap Wire/Hex actions for Consensus Matrix, ECS Geo-Steering, and CT Log Certificates (#52)',
+    async () => {
+      const makeMiniLog = (
+        id: string,
+        endpoint: string,
+        qname: string,
+        qtype: number,
+        qtypeName: string,
+        purpose: string,
+        ecsSubnet?: string
+      ): DohQueryLog => ({
+        id,
+        qname,
+        qtype,
+        qtypeName,
+        cd: false,
+        doBit: true,
+        endpoint,
+        startedAt: 1700000000000,
+        latencyMs: 19,
+        httpStatus: 200,
+        wireBase64: 'AA==',
+        requestWireBase64: 'AA==',
+        purpose,
+        ...(ecsSubnet ? { ecsSubnet } : {}),
+        packet: {
+          id: 1,
+          flags: {
+            qr: true,
+            opcode: 0,
+            aa: false,
+            tc: false,
+            rd: true,
+            ra: true,
+            z: 0,
+            ad: true,
+            cd: false,
+            rcode: 0,
+          },
+          questions: [{ name: qname, type: qtype, typeName: qtypeName, qclass: 1 }],
+          answers: [],
+          authorities: [],
+          additionals: [],
+          wireSize: 96,
+        },
+      });
+
+      const qCf = makeMiniLog(
+        'q-52-cf',
+        'https://1.1.1.1/dns-query',
+        'edge.example.org.',
+        1,
+        'A',
+        'Consensus probe (1.1.1.1 A)'
+      );
+      const qProtective = makeMiniLog(
+        'q-52-prot',
+        'https://protective.joindns4.eu/dns-query',
+        'edge.example.org.',
+        1,
+        'A',
+        'Consensus probe (protective.joindns4.eu A)'
+      );
+      const qEcsV4 = makeMiniLog(
+        'q-52-ecs-v4',
+        'https://8.8.8.8/dns-query',
+        'edge.example.org.',
+        1,
+        'A',
+        'ECS regional probe (US-East A 71.252.0.0/24)',
+        '71.252.0.0/24'
+      );
+      const qEcsV6 = makeMiniLog(
+        'q-52-ecs-v6',
+        'https://8.8.8.8/dns-query',
+        'edge.example.org.',
+        28,
+        'AAAA',
+        'ECS regional probe (US-East AAAA 2600:4040::/56)',
+        '2600:4040::/56'
+      );
+      const qCaa = makeMiniLog(
+        'q-52-caa',
+        'https://1.1.1.1/dns-query',
+        'edge.example.org.',
+        257,
+        'CAA',
+        'CAA policy check (edge.example.org. CAA)'
+      );
+      const qTlsa = makeMiniLog(
+        'q-52-tlsa',
+        'https://1.1.1.1/dns-query',
+        '_443._tcp.edge.example.org.',
+        52,
+        'TLSA',
+        'Web DANE check (_443._tcp.edge.example.org. TLSA)'
+      );
+
+      const consensusSnap: AnalysisSnapshot = {
+        ...ipv6FixtureForMobileTest(),
+        id: 'snap-mobile-consensus-52',
+        mode: 'consensus',
+        targetName: 'edge.example.org.',
+        displayDomain: 'edge.example.org',
+        queries: [qCf, qProtective, qEcsV4, qEcsV6],
+        consensusAnalysis: {
+          targetDomain: 'edge.example.org.',
+          displayDomain: 'edge.example.org',
+          soaZone: 'example.org.',
+          reachableCount: 2,
+          unfilteredResolvedCount: 1,
+          protectiveBlockedResolvers: ['protective.joindns4.eu'],
+          dnssecBogusResolvers: [],
+          upstreamErrorResolvers: [],
+          adBitConsensus: 'mixed-ad',
+          rcodeConsensus: 'protective-filtered',
+          answerConsensus: 'protective-sinkhole',
+          soaSerialConsensus: 'synchronized',
+          uniqueSoaSerials: [{ serial: 2026122001, resolvers: ['1.1.1.1'] }],
+          keyTagConsensus: 'synchronized',
+          edeHighlights: [
+            {
+              resolverLabel: 'protective.joindns4.eu',
+              infoCode: 15,
+              name: 'Blocked',
+              category: 'policy-blocked',
+              extraText: 'Filtered by DNS4EU threat feed',
+            },
+          ],
+          overallVerdict: 'protective-blocked',
+          summary: '1 protective resolver filtered edge.example.org.',
+          resolvers: [
+            {
+              endpoint: 'https://1.1.1.1/dns-query',
+              shortLabel: '1.1.1.1',
+              provider: 'Cloudflare',
+              role: 'unfiltered',
+              reachable: true,
+              latencyMs: 14,
+              rcode: 0,
+              rcodeName: 'NOERROR',
+              adBit: true,
+              ipv4Answers: ['198.51.100.10'],
+              ipv6Answers: ['2001:db8::10'],
+              cnameChain: ['cdn.edge.example.org.'],
+              soaSerial: 2026122001,
+              soaZone: 'example.org.',
+              dsKeyTags: [2371],
+              dnskeyKeyTags: [2371, 34505],
+              ede: [],
+              nsid: { rawHex: '6672613031', byteLength: 5, ascii: 'fra01', display: 'fra01' },
+              dohPaddingStatus: 'padded-468',
+              padding: {
+                byteLength: 200,
+                allZeroBytes: true,
+                packetWireSize: 468,
+                alignedTo468: true,
+                alignedTo128: false,
+              },
+              isSinkholed: false,
+              classification: 'resolved-secure',
+              summary: 'Resolved with AD=1',
+            },
+            {
+              endpoint: 'https://protective.joindns4.eu/dns-query',
+              shortLabel: 'protective.joindns4.eu',
+              provider: 'DNS4EU Protective',
+              role: 'protective',
+              reachable: true,
+              latencyMs: 22,
+              rcode: 0,
+              rcodeName: 'NOERROR',
+              adBit: false,
+              ipv4Answers: ['0.0.0.0'],
+              ipv6Answers: [],
+              cnameChain: [],
+              soaSerial: undefined,
+              dsKeyTags: [],
+              dnskeyKeyTags: [],
+              ede: [{ infoCode: 15, name: 'Blocked', extraText: 'Filtered by DNS4EU threat feed' }],
+              isSinkholed: true,
+              classification: 'policy-blocked',
+              summary: 'Blocked by protective policy',
+            },
+          ],
+          ecsGeo: {
+            ecsEndpoint: 'https://8.8.8.8/dns-query',
+            ecsEndpointLabel: 'Google 8.8.8.8',
+            ecsSupportedByResolver: true,
+            steeringModel: 'geodns-ip',
+            uniqueIpv4PoolCount: 1,
+            uniqueIpv6PoolCount: 1,
+            uniqueCnameTargets: ['iad.cdn.example.org.'],
+            ipv4ScopeRange: { min: 24, max: 24 },
+            ipv6ScopeRange: { min: 56, max: 56 },
+            optOutHonored: true,
+            cacheBustingRegions: [],
+            anomalyRegions: [],
+            summary: 'GeoDNS regional steering active.',
+            regions: [
+              {
+                regionId: 'us-east',
+                regionLabel: 'US-East',
+                locationHint: 'Ashburn, VA · Verizon',
+                isPrivacyOptOut: false,
+                asns: [{ asn: 13335, asName: 'CLOUDFLARENET', country: 'US' }],
+                bgpPrefixes: ['198.51.100.0/24'],
+                countries: ['US'],
+                rpkiStatus: 'valid',
+                ipv4: {
+                  qtype: 'A',
+                  querySubnet: '71.252.0.0/24',
+                  sourcePrefixLength: 24,
+                  reachable: true,
+                  latencyMs: 18,
+                  rcode: 0,
+                  rcodeName: 'NOERROR',
+                  adBit: true,
+                  responseEcs: {
+                    family: 1,
+                    familyName: 'IPv4',
+                    sourcePrefixLength: 24,
+                    scopePrefixLength: 24,
+                    address: '71.252.0.0',
+                    rawAddressHex: '47fc00',
+                    addressByteLength: 3,
+                    presentation: '71.252.0.0/24/24',
+                  },
+                  cnameChain: ['iad.cdn.example.org.'],
+                  terminalOwner: 'iad.cdn.example.org.',
+                  answers: ['198.51.100.10'],
+                  minTtl: 60,
+                  ede: [],
+                  isDanglingCname: false,
+                  isCacheBustingScope: false,
+                  hasWireAnomaly: false,
+                  wireAnomalyNotes: [],
+                },
+                ipv6: {
+                  qtype: 'AAAA',
+                  querySubnet: '2600:4040::/56',
+                  sourcePrefixLength: 56,
+                  reachable: true,
+                  latencyMs: 21,
+                  rcode: 0,
+                  rcodeName: 'NOERROR',
+                  adBit: true,
+                  responseEcs: {
+                    family: 2,
+                    familyName: 'IPv6',
+                    sourcePrefixLength: 56,
+                    scopePrefixLength: 56,
+                    address: '2600:4040::',
+                    rawAddressHex: '26004040000000',
+                    addressByteLength: 7,
+                    presentation: '2600:4040::/56/56',
+                  },
+                  cnameChain: ['iad.cdn.example.org.'],
+                  terminalOwner: 'iad.cdn.example.org.',
+                  answers: ['2001:db8::10'],
+                  minTtl: 60,
+                  ede: [],
+                  isDanglingCname: false,
+                  isCacheBustingScope: false,
+                  hasWireAnomaly: false,
+                  wireAnomalyNotes: [],
+                },
+              },
+            ],
+          },
+        },
+      };
+
+      const webSnap: AnalysisSnapshot = {
+        ...ipv6FixtureForMobileTest(),
+        id: 'snap-mobile-web-ct-52',
+        mode: 'web',
+        targetName: 'edge.example.org.',
+        displayDomain: 'edge.example.org',
+        queries: [qCaa, qTlsa],
+        webAnalysis: {
+          targetDomain: 'edge.example.org.',
+          displayDomain: 'edge.example.org',
+          cnameChain: [],
+          ipv4Addresses: ['198.51.100.10'],
+          ipv6Addresses: ['2001:db8::10'],
+          addressDnssecStatus: 'secure',
+          httpsStatus: 'ech-enabled',
+          httpsDnssecStatus: 'secure',
+          httpsRecords: [],
+          svcbRecords: [],
+          supportsHttp3: true,
+          supportsHttp2: true,
+          echEnabled: true,
+          echPublicNames: ['cloudflare-ech.com'],
+          ipHintStatus: 'not-used',
+          httpsSummary: 'HTTPS + ECH active.',
+          caa: {
+            status: 'enforced',
+            effectiveOwner: 'edge.example.org.',
+            dnssecStatus: 'secure',
+            hops: [
+              {
+                name: 'edge.example.org.',
+                displayName: 'edge.example.org',
+                depth: 0,
+                dnssecStatus: 'secure',
+                records: [
+                  {
+                    ownerName: 'edge.example.org.',
+                    flags: 0,
+                    critical: false,
+                    tag: 'issue',
+                    rawValue: 'letsencrypt.org',
+                    caDomain: 'letsencrypt.org',
+                    parameters: [],
+                    recognizedTag: true,
+                    valid: true,
+                    issues: [],
+                  },
+                ],
+                isEffectivePolicySource: true,
+              },
+            ],
+            issueCas: ['letsencrypt.org'],
+            issuewildCas: [],
+            iodefUris: [],
+            hasAcmeAccountBinding: false,
+            hasCriticalUnknownTag: false,
+            issues: [],
+            summary: 'CAA restricts issuance to letsencrypt.org.',
+          },
+          webDane: {
+            qname: '_443._tcp.edge.example.org.',
+            resolvedOwner: '_443._tcp.edge.example.org.',
+            cnameChain: [],
+            status: 'dane-valid',
+            dnssecStatus: 'secure',
+            records: [],
+            rolloverReady: true,
+            summary: 'DANE TLSA active.',
+          },
+          sshfp: {
+            present: false,
+            status: 'not-deployed',
+            dnssecStatus: 'secure',
+            records: [],
+            summary: 'No SSHFP.',
+          },
+          ctAnalysis: {
+            status: 'caa-compliant',
+            source: 'crt.sh',
+            queriedDomain: 'edge.example.org',
+            totalEntries: 2,
+            activeCertCount: 2,
+            expiredCertCount: 0,
+            mismatchedActiveCertCount: 0,
+            tlsaMatchedCertCount: 1,
+            discoveredSubdomains: ['api.edge.example.org'],
+            summary: '2 active CT certificates match CAA policy.',
+            issuers: [
+              {
+                friendlyName: "Let's Encrypt E5",
+                mappedCaaDomains: ['letsencrypt.org'],
+                activeCertCount: 2,
+                wildcardCertCount: 0,
+                latestNotBefore: '2026-11-01T00:00:00Z',
+                caaAuthorized: true,
+                authorizedForIssue: true,
+                authorizedForWildcard: false,
+              },
+            ],
+            certificates: [
+              {
+                id: 'ct-52-1',
+                dnsNames: ['edge.example.org', 'api.edge.example.org'],
+                hasWildcardForTarget: false,
+                coversTargetDirectly: true,
+                issuerFriendlyName: "Let's Encrypt E5",
+                issuerDn: "C=US, O=Let's Encrypt, CN=E5",
+                mappedCaaDomains: ['letsencrypt.org'],
+                notBefore: '2026-11-01T00:00:00Z',
+                notAfter: '2027-01-30T23:59:59Z',
+                isExpired: false,
+                revoked: false,
+                caaAuthorized: 'authorized',
+                caaNote: 'Authorized by issue "letsencrypt.org"',
+                matchesTlsa: true,
+                matchedTlsaSummary: 'Matches DANE-EE 3 1 1 SPKI SHA-256',
+              },
+              {
+                id: 'ct-52-2',
+                dnsNames: ['legacy-very-long-service-endpoint-hostname.edge.example.org'],
+                hasWildcardForTarget: false,
+                coversTargetDirectly: false,
+                issuerFriendlyName: 'DigiCert TLS Hybrid ECC SHA384 2020 CA1',
+                issuerDn: 'C=US, O=DigiCert Inc, CN=DigiCert TLS Hybrid ECC SHA384 2020 CA1',
+                mappedCaaDomains: ['digicert.com'],
+                notBefore: '2026-10-15T00:00:00Z',
+                notAfter: '2027-10-15T23:59:59Z',
+                isExpired: false,
+                revoked: false,
+                caaAuthorized: 'unauthorized-ca',
+                caaNote: 'digicert.com is not listed in CAA issue tags',
+                matchesTlsa: false,
+              },
+            ],
+          },
+        },
+      };
+
+      const { JSDOM } = (await import('jsdom' as string)) as {
+        JSDOM: new (markup?: string, opts?: { url?: string }) => {
+          window: Window & typeof globalThis;
+        };
+      };
+      const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+        url: 'https://digdeep.test/',
+      });
+      const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+      Object.defineProperty(globalThis, 'window', { value: dom.window, configurable: true });
+      Object.defineProperty(globalThis, 'document', {
+        value: dom.window.document,
+        configurable: true,
+      });
+      (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+        true;
+
+      try {
+        const { act } = await import('react');
+        const { createRoot } = await import('react-dom/client');
+        const container = dom.window.document.getElementById('root')!;
+        const root = createRoot(container);
+
+        const wireCalls: Array<{ queryId: string; mode?: string }> = [];
+
+        // 1. ConsensusView: Multi-Resolver DoH Matrix + 7-Region ECS Geo-Steering mobile cards & Cards/Table toggles
+        await act(async () => {
+          root.render(
+            <ConsensusView
+              snapshot={consensusSnap}
+              onOpenChainGraph={() => {}}
+              onOpenWireResponses={() => {}}
+              onInspectWireQuery={(queryId, mode) => wireCalls.push({ queryId, mode })}
+            />
+          );
+        });
+
+        const resolverCardsWrap = container.querySelector(
+          '[data-testid="consensus-matrix-mobile-cards"]'
+        ) as HTMLDivElement;
+        const resolverTableWrap = container.querySelector(
+          '[data-testid="consensus-matrix-desktop-table"]'
+        ) as HTMLDivElement;
+        expect(resolverCardsWrap.className).toContain('md:hidden');
+        expect(resolverTableWrap.className).toContain('hidden md:block');
+
+        const resolverCards = container.querySelectorAll(
+          '[data-testid="consensus-resolver-mobile-card"]'
+        );
+        expect(resolverCards.length).toBe(2);
+        expect(resolverCards[0]!.textContent).toContain('1.1.1.1');
+        expect(resolverCards[0]!.textContent).toContain('PoP: fra01');
+        expect(resolverCards[0]!.textContent).toContain('PAD 468B ✓');
+        expect(resolverCards[0]!.textContent).toContain('2026122001');
+        expect(resolverCards[1]!.textContent).toContain('EDE 15: Blocked');
+        expect(resolverCards[1]!.textContent).toContain('Filtered by DNS4EU threat feed');
+
+        // Tap 1-tap Wire & Hex buttons inside mobile resolver card
+        const mobileWireBtn = resolverCards[0]!.querySelector(
+          '[data-testid="consensus-mobile-wire-btn"]'
+        ) as HTMLButtonElement;
+        const mobileHexBtn = resolverCards[0]!.querySelector(
+          '[data-testid="consensus-mobile-hex-btn"]'
+        ) as HTMLButtonElement;
+        await act(async () => {
+          mobileWireBtn.click();
+          mobileHexBtn.click();
+        });
+        expect(wireCalls).toEqual([
+          { queryId: 'q-52-cf', mode: 'dig' },
+          { queryId: 'q-52-cf', mode: 'hex-resp' },
+        ]);
+
+        // Switch Multi-Resolver mobile toggle to Table -> table shown, cards hidden; switch back -> cards shown
+        const resolverTableBtn = container.querySelector(
+          '[data-testid="consensus-matrix-view-table"]'
+        ) as HTMLButtonElement;
+        const resolverCardsBtn = container.querySelector(
+          '[data-testid="consensus-matrix-view-cards"]'
+        ) as HTMLButtonElement;
+        await act(async () => {
+          resolverTableBtn.click();
+        });
+        expect(resolverCardsWrap.className).toBe('hidden');
+        expect(resolverTableWrap.className).toContain('block overflow-x-auto');
+        await act(async () => {
+          resolverCardsBtn.click();
+        });
+        expect(resolverCardsWrap.className).toContain('md:hidden');
+
+        // Verify ECS Geo-Steering mobile cards & 1-tap v4/v6/Hex wire buttons + Cards/Table toggle
+        const ecsCardsWrap = container.querySelector(
+          '[data-testid="ecs-matrix-mobile-cards"]'
+        ) as HTMLDivElement;
+        const ecsTableWrap = container.querySelector(
+          '[data-testid="ecs-matrix-desktop-table"]'
+        ) as HTMLDivElement;
+        expect(ecsCardsWrap.className).toContain('md:hidden');
+        expect(ecsTableWrap.className).toContain('hidden md:block');
+
+        const ecsCard = container.querySelector(
+          '[data-testid="ecs-region-mobile-card"]'
+        ) as HTMLDivElement;
+        expect(ecsCard.textContent).toContain('US-East');
+        expect(ecsCard.textContent).toContain('AS13335');
+        expect(ecsCard.textContent).toContain('ROA VALID');
+        expect(ecsCard.textContent).toContain('SRC /24 → SCOPE /24');
+
+        wireCalls.length = 0;
+        await act(async () => {
+          (ecsCard.querySelector('[data-testid="ecs-mobile-wire-v4-btn"]') as HTMLButtonElement).click();
+          (ecsCard.querySelector('[data-testid="ecs-mobile-wire-v6-btn"]') as HTMLButtonElement).click();
+          (ecsCard.querySelector('[data-testid="ecs-mobile-hex-btn"]') as HTMLButtonElement).click();
+        });
+        expect(wireCalls).toEqual([
+          { queryId: 'q-52-ecs-v4', mode: 'dig' },
+          { queryId: 'q-52-ecs-v6', mode: 'dig' },
+          { queryId: 'q-52-ecs-v4', mode: 'hex-resp' },
+        ]);
+
+        await act(async () => {
+          (container.querySelector('[data-testid="ecs-matrix-view-table"]') as HTMLButtonElement).click();
+        });
+        expect(ecsCardsWrap.className).toBe('hidden');
+        expect(ecsTableWrap.className).toContain('block overflow-x-auto');
+
+        // 2. WebAnalysisView: CT Log Certificates mobile stacked cards, 1-tap TLSA/CAA Wire & Hex, and Cards/Table toggle
+        wireCalls.length = 0;
+        await act(async () => {
+          root.render(
+            <WebAnalysisView
+              snapshot={webSnap}
+              onJumpToGraphTarget={() => {}}
+              onOpenChainGraph={() => {}}
+              onInspectWireQuery={(queryId, mode) => wireCalls.push({ queryId, mode })}
+            />
+          );
+        });
+
+        const ctCardsWrap = container.querySelector(
+          '[data-testid="ct-certs-mobile-cards"]'
+        ) as HTMLDivElement;
+        const ctTableWrap = container.querySelector(
+          '[data-testid="ct-certs-desktop-table"]'
+        ) as HTMLDivElement;
+        expect(ctCardsWrap.className).toContain('md:hidden');
+        expect(ctTableWrap.className).toContain('hidden md:block');
+
+        const ctCards = container.querySelectorAll('[data-testid="ct-cert-mobile-card"]');
+        expect(ctCards.length).toBe(2);
+        expect(ctCards[0]!.textContent).toContain("Let's Encrypt E5");
+        expect(ctCards[0]!.textContent).toContain('Matches _443._tcp TLSA ✓');
+        expect(ctCards[0]!.textContent).toContain('CAA AUTHORIZED ✓');
+        expect(ctCards[0]!.textContent).toContain('TLSA Wire');
+        expect(ctCards[1]!.textContent).toContain('UNAUTHORIZED CA');
+        expect(ctCards[1]!.textContent).toContain('CAA Wire');
+
+        await act(async () => {
+          (ctCards[0]!.querySelector('[data-testid="ct-mobile-wire-btn"]') as HTMLButtonElement).click();
+          (ctCards[1]!.querySelector('[data-testid="ct-mobile-hex-btn"]') as HTMLButtonElement).click();
+        });
+        expect(wireCalls).toEqual([
+          { queryId: 'q-52-tlsa', mode: 'dig' },
+          { queryId: 'q-52-caa', mode: 'hex-resp' },
+        ]);
+
+        await act(async () => {
+          (container.querySelector('[data-testid="ct-certs-view-table"]') as HTMLButtonElement).click();
+        });
+        expect(ctCardsWrap.className).toBe('hidden');
+        expect(ctTableWrap.className).toContain('block overflow-x-auto');
+
+        await act(async () => {
+          root.unmount();
+        });
+      } finally {
+        if (prevDocument) {
+          Object.defineProperty(globalThis, 'document', prevDocument);
+        } else {
+          delete (globalThis as { document?: unknown }).document;
+        }
+        if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+      }
+    }
   );
 });
 

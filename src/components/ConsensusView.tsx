@@ -10,12 +10,14 @@ import {
   GitCommit,
   Globe,
   KeyRound,
+  LayoutList,
   Loader2,
   Network,
   Play,
   Radio,
   ShieldAlert,
   ShieldCheck,
+  Table2,
   Terminal,
 } from 'lucide-react';
 import type { DohResolverRole } from '../dns/constants';
@@ -320,6 +322,7 @@ function EcsGeoSection({
     digCmd: string;
   } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [ecsMobileLayout, setEcsMobileLayout] = useState<'cards' | 'table'>('cards');
 
   const steeringMeta = getEcsSteeringBadgeMeta(ecsGeo.steeringModel);
 
@@ -397,6 +400,41 @@ function EcsGeoSection({
             <span className="rounded-md px-2 py-0.5 font-mono text-[10px] bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-500/25">
               via {ecsGeo.ecsEndpointLabel}
             </span>
+            <div
+              data-testid="ecs-matrix-mobile-view-toggle"
+              role="group"
+              aria-label="ECS Geo-Steering mobile layout"
+              className="md:hidden inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-950 p-0.5 text-[11px] font-medium"
+            >
+              <button
+                type="button"
+                data-testid="ecs-matrix-view-cards"
+                aria-pressed={ecsMobileLayout === 'cards'}
+                onClick={() => setEcsMobileLayout('cards')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                  ecsMobileLayout === 'cards'
+                    ? 'bg-cyan-500 text-slate-950 font-semibold shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <LayoutList className="w-3 h-3" />
+                <span>Cards</span>
+              </button>
+              <button
+                type="button"
+                data-testid="ecs-matrix-view-table"
+                aria-pressed={ecsMobileLayout === 'table'}
+                onClick={() => setEcsMobileLayout('table')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                  ecsMobileLayout === 'table'
+                    ? 'bg-cyan-500 text-slate-950 font-semibold shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Table2 className="w-3 h-3" />
+                <span>Table</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -492,8 +530,245 @@ function EcsGeoSection({
         )}
       </div>
 
-      {/* Regional ECS Matrix Table */}
-      <div className="overflow-x-auto">
+      {/* Mobile Stacked Regional ECS Cards (< md) */}
+      <div
+        data-testid="ecs-matrix-mobile-cards"
+        className={
+          ecsMobileLayout === 'cards'
+            ? 'md:hidden p-3 space-y-2.5 bg-slate-50/40 dark:bg-slate-950/30'
+            : 'hidden'
+        }
+      >
+        {ecsGeo.regions.map((reg) => {
+          const terminalCname =
+            reg.ipv4.cnameChain[reg.ipv4.cnameChain.length - 1] ??
+            reg.ipv6.cnameChain[reg.ipv6.cnameChain.length - 1];
+          const rpkiMeta = reg.rpkiStatus ? getRpkiBadgeMeta(reg.rpkiStatus) : null;
+          const primaryAsn = reg.asns[0];
+          const v4Rcode = reg.ipv4.reachable ? reg.ipv4.rcode : -1;
+          const v6Rcode = reg.ipv6.reachable ? reg.ipv6.rcode : -1;
+          const adVerified =
+            (reg.ipv4.reachable && reg.ipv4.rcode === 0 && reg.ipv4.adBit) ||
+            (reg.ipv6.reachable && reg.ipv6.rcode === 0 && reg.ipv6.adBit);
+          const ecsWire = onInspectWireQuery
+            ? findEcsRegionWireQueries(reg, queries)
+            : { ipv4: undefined, ipv6: undefined };
+          const isEcsRowWireActive = Boolean(
+            activeWireQueryId &&
+              (ecsWire.ipv4?.id === activeWireQueryId || ecsWire.ipv6?.id === activeWireQueryId)
+          );
+          const isEcsV4Active = Boolean(
+            activeWireQueryId &&
+              ecsWire.ipv4?.id === activeWireQueryId &&
+              (!activeWireMode || activeWireMode === 'dig')
+          );
+          const isEcsV6Active = Boolean(
+            activeWireQueryId &&
+              ecsWire.ipv6?.id === activeWireQueryId &&
+              (!activeWireMode || activeWireMode === 'dig')
+          );
+          const isEcsHexActive = Boolean(
+            isEcsRowWireActive && (activeWireMode === 'hex-resp' || activeWireMode === 'hex-req')
+          );
+
+          return (
+            <div
+              key={reg.regionId}
+              data-testid="ecs-region-mobile-card"
+              data-region-id={reg.regionId}
+              data-wire-active={isEcsRowWireActive ? 'true' : undefined}
+              className={`rounded-xl border p-3 space-y-2.5 text-xs min-w-0 transition-colors ${
+                isEcsRowWireActive
+                  ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
+                  : reg.isPrivacyOptOut
+                    ? 'border-purple-500/30 bg-white dark:bg-slate-900/95'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/95'
+              }`}
+            >
+              {/* Region Title + RCODE/AD/Latency */}
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Globe className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {reg.regionLabel}
+                    </span>
+                    {reg.isPrivacyOptOut && (
+                      <span className="rounded px-1.5 py-0.2 font-mono text-[9px] font-bold bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30">
+                        OPT-OUT
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-500">{reg.locationHint}</div>
+                  <div className="font-mono text-[10px] text-slate-400 break-all">
+                    {reg.ipv4.querySubnet} · {reg.ipv6.querySubnet}
+                  </div>
+                </div>
+
+                <div className="shrink-0 flex flex-col items-end gap-1 font-mono">
+                  {!reg.ipv4.reachable && !reg.ipv6.reachable ? (
+                    <span className="text-slate-400 text-[11px]">TIMEOUT</span>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-1">
+                        <span
+                          className={
+                            v4Rcode === 0 || v6Rcode === 0
+                              ? 'text-emerald-600 dark:text-emerald-400 font-bold text-[11px]'
+                              : 'text-rose-600 dark:text-rose-400 font-bold text-[11px]'
+                          }
+                        >
+                          {reg.ipv4.reachable ? reg.ipv4.rcodeName : reg.ipv6.rcodeName}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.2 text-[10px] ${
+                            adVerified
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold'
+                              : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                          }`}
+                        >
+                          AD={adVerified ? '1' : '0'}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-slate-400">
+                        {Math.max(reg.ipv4.latencyMs, reg.ipv6.latencyMs)}ms
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* CNAME & Edge BGP ASN / RPKI Strip */}
+              {(terminalCname || primaryAsn) && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200/70 dark:border-slate-800/80 px-2.5 py-1.5 text-[11px] font-mono min-w-0">
+                  {terminalCname && (
+                    <div className="flex flex-wrap items-center gap-1 min-w-0 break-all">
+                      <span className="text-slate-400 font-sans text-[10px] uppercase font-semibold">
+                        CNAME:
+                      </span>
+                      <span className="text-cyan-700 dark:text-cyan-300">
+                        <HostnameBadge hostname={terminalCname} />
+                      </span>
+                      {reg.ipv4.cnameChain.length > 1 && (
+                        <span className="text-[10px] text-slate-400">
+                          ({reg.ipv4.cnameChain.length} hops)
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {primaryAsn && (
+                    <div className="flex flex-wrap items-center gap-1 min-w-0">
+                      <span className="text-slate-400 font-sans text-[10px] uppercase font-semibold">
+                        Edge:
+                      </span>
+                      <span className="font-bold text-slate-800 dark:text-slate-200">
+                        AS{primaryAsn.asn}
+                      </span>
+                      {reg.countries[0] && (
+                        <span className="rounded bg-slate-200/70 dark:bg-slate-800 px-1 py-0.2 text-[10px] text-slate-600 dark:text-slate-300">
+                          {reg.countries[0]}
+                        </span>
+                      )}
+                      {rpkiMeta && (
+                        <span
+                          className={`rounded px-1.5 py-0.2 text-[9px] font-bold ${rpkiMeta.cls}`}
+                        >
+                          {rpkiMeta.label}
+                        </span>
+                      )}
+                      {primaryAsn.asName && (
+                        <span className="font-sans text-[11px] text-slate-500 truncate max-w-[180px]">
+                          {primaryAsn.asName}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Stacked IPv4 & IPv6 Answers + RFC 7871 SCOPE */}
+              <div className="grid grid-cols-1 gap-1.5 font-mono">
+                <div className="rounded-lg border border-slate-200/70 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/50 px-2.5 py-1.5 space-y-1 min-w-0">
+                  <div className="text-[10px] font-sans font-semibold uppercase tracking-wider text-slate-400">
+                    IPv4 Answers &amp; ECS SCOPE
+                  </div>
+                  <EcsAddressCell probe={reg.ipv4} isPrivacyOptOut={reg.isPrivacyOptOut} />
+                </div>
+                <div className="rounded-lg border border-slate-200/70 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/50 px-2.5 py-1.5 space-y-1 min-w-0">
+                  <div className="text-[10px] font-sans font-semibold uppercase tracking-wider text-slate-400">
+                    IPv6 Answers &amp; ECS SCOPE
+                  </div>
+                  <EcsAddressCell probe={reg.ipv6} isPrivacyOptOut={reg.isPrivacyOptOut} />
+                </div>
+              </div>
+
+              {/* 1-Tap Wire & Hex Inspection Footer */}
+              {onInspectWireQuery && (ecsWire.ipv4 || ecsWire.ipv6) && (
+                <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
+                  {ecsWire.ipv4 && (
+                    <button
+                      type="button"
+                      data-testid="ecs-mobile-wire-v4-btn"
+                      data-wire-active={isEcsV4Active ? 'true' : undefined}
+                      onClick={() => onInspectWireQuery(ecsWire.ipv4!.id, 'dig')}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer ${
+                        isEcsV4Active
+                          ? 'border-cyan-500 bg-cyan-500 text-slate-950 font-semibold'
+                          : 'border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-slate-50 dark:bg-slate-950 font-medium text-cyan-700 dark:text-cyan-300'
+                      }`}
+                    >
+                      <Terminal className="w-3 h-3" />
+                      <span>v4 Wire</span>
+                    </button>
+                  )}
+                  {ecsWire.ipv6 && (
+                    <button
+                      type="button"
+                      data-testid="ecs-mobile-wire-v6-btn"
+                      data-wire-active={isEcsV6Active ? 'true' : undefined}
+                      onClick={() => onInspectWireQuery(ecsWire.ipv6!.id, 'dig')}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer ${
+                        isEcsV6Active
+                          ? 'border-cyan-500 bg-cyan-500 text-slate-950 font-semibold'
+                          : 'border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-slate-50 dark:bg-slate-950 font-medium text-cyan-700 dark:text-cyan-300'
+                      }`}
+                    >
+                      <Terminal className="w-3 h-3" />
+                      <span>v6 Wire</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="ecs-mobile-hex-btn"
+                    data-wire-active={isEcsHexActive ? 'true' : undefined}
+                    onClick={() =>
+                      onInspectWireQuery((ecsWire.ipv4 ?? ecsWire.ipv6)!.id, 'hex-resp')
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer ${
+                      isEcsHexActive
+                        ? 'border-cyan-500 bg-cyan-500 text-slate-950 font-semibold'
+                        : 'border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-slate-50 dark:bg-slate-950 font-medium text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Binary className="w-3 h-3" />
+                    <span>Hex</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Regional ECS Matrix Table (Desktop >= md, or Mobile when Table view is selected) */}
+      <div
+        data-testid="ecs-matrix-desktop-table"
+        className={
+          ecsMobileLayout === 'table'
+            ? 'block overflow-x-auto'
+            : 'hidden md:block overflow-x-auto'
+        }
+      >
         <table className="w-full text-left border-collapse text-xs">
           <thead>
             <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -931,6 +1206,7 @@ export function ConsensusView({
   activeWireMode?: FocusedWireSubMode | null;
 }) {
   seedIpAsnCacheFromSnapshot(snapshot);
+  const [resolverMobileLayout, setResolverMobileLayout] = useState<'cards' | 'table'>('cards');
   const consensus = snapshot.consensusAnalysis;
   if (!consensus) return null;
 
@@ -1163,6 +1439,41 @@ export function ConsensusView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              data-testid="consensus-matrix-mobile-view-toggle"
+              role="group"
+              aria-label="Multi-Resolver Matrix mobile layout"
+              className="md:hidden inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-950 p-0.5 text-[11px] font-medium"
+            >
+              <button
+                type="button"
+                data-testid="consensus-matrix-view-cards"
+                aria-pressed={resolverMobileLayout === 'cards'}
+                onClick={() => setResolverMobileLayout('cards')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                  resolverMobileLayout === 'cards'
+                    ? 'bg-cyan-500 text-slate-950 font-semibold shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <LayoutList className="w-3 h-3" />
+                <span>Cards</span>
+              </button>
+              <button
+                type="button"
+                data-testid="consensus-matrix-view-table"
+                aria-pressed={resolverMobileLayout === 'table'}
+                onClick={() => setResolverMobileLayout('table')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                  resolverMobileLayout === 'table'
+                    ? 'bg-cyan-500 text-slate-950 font-semibold shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Table2 className="w-3 h-3" />
+                <span>Table</span>
+              </button>
+            </div>
             {onOpenLiveWatch && (
               <button
                 type="button"
@@ -1193,7 +1504,249 @@ export function ConsensusView({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile Stacked Resolver Cards (< md) */}
+        <div
+          data-testid="consensus-matrix-mobile-cards"
+          className={
+            resolverMobileLayout === 'cards'
+              ? 'md:hidden p-3 space-y-2.5 bg-slate-50/40 dark:bg-slate-950/30'
+              : 'hidden'
+          }
+        >
+          {consensus.resolvers.map((r) => {
+            const roleMeta = getRoleBadgeMeta(r.role);
+            const classMeta = getClassificationBadgeMeta(r.classification);
+            const resolverWireQuery = onInspectWireQuery
+              ? findConsensusResolverWireQuery(r, snapshot)
+              : undefined;
+            const isResolverWireActive = Boolean(
+              activeWireQueryId && resolverWireQuery?.id === activeWireQueryId
+            );
+            const isResolverDigActive = Boolean(
+              isResolverWireActive && (!activeWireMode || activeWireMode === 'dig')
+            );
+            const isResolverHexActive = Boolean(
+              isResolverWireActive &&
+                (activeWireMode === 'hex-resp' || activeWireMode === 'hex-req')
+            );
+            const allIps = [...r.ipv4Answers, ...r.ipv6Answers];
+
+            return (
+              <div
+                key={r.endpoint}
+                data-testid="consensus-resolver-mobile-card"
+                data-resolver-label={r.shortLabel}
+                data-wire-active={isResolverWireActive ? 'true' : undefined}
+                className={`rounded-xl border p-3 space-y-2.5 text-xs min-w-0 transition-colors ${
+                  isResolverWireActive
+                    ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/95'
+                }`}
+              >
+                {/* Header: Resolver Label + Provider + Role + Verdict */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
+                        {r.shortLabel}
+                      </span>
+                      <span
+                        className={`inline-block rounded px-1.5 py-0.2 font-mono text-[9.5px] font-bold ${roleMeta.cls}`}
+                      >
+                        {roleMeta.label}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">{r.provider}</div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold ${classMeta.cls}`}
+                  >
+                    {classMeta.label}
+                  </span>
+                </div>
+
+                {/* Telemetry Strip: RCODE, AD, Latency, NSID PoP & Padding */}
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                  {r.reachable ? (
+                    <>
+                      <span
+                        className={
+                          r.rcode === 0
+                            ? 'text-emerald-600 dark:text-emerald-400 font-bold'
+                            : r.rcode === 3
+                              ? 'text-amber-600 dark:text-amber-400 font-bold'
+                              : 'text-rose-600 dark:text-rose-400 font-bold'
+                        }
+                      >
+                        {r.rcodeName}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.2 text-[10px] ${
+                          r.adBit
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                        }`}
+                      >
+                        AD={r.adBit ? '1' : '0'}
+                      </span>
+                      <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.2 text-[10px] text-slate-600 dark:text-slate-300">
+                        {r.latencyMs}ms
+                      </span>
+                      {r.nsid && r.nsid.byteLength > 0 && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded bg-cyan-500/10 text-cyan-800 dark:text-cyan-200 border border-cyan-500/25 px-1.5 py-0.2 text-[9.5px] font-semibold"
+                          title={`RFC 5001 EDNS0 NSID Anycast PoP: ${r.nsid.display}`}
+                        >
+                          <span>PoP: {r.nsid.display}</span>
+                          {r.distinctNsidPops && r.distinctNsidPops.length > 1 && (
+                            <span className="text-violet-600 dark:text-violet-300">
+                              (+{r.distinctNsidPops.length - 1})
+                            </span>
+                          )}
+                        </span>
+                      )}
+                      {r.dohPaddingStatus && (
+                        <span
+                          className={`rounded px-1.5 py-0.2 text-[9.5px] font-semibold ${
+                            r.dohPaddingStatus === 'padded-468' ||
+                            r.dohPaddingStatus === 'padded-128'
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25'
+                              : r.dohPaddingStatus === 'padded-unaligned'
+                                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border border-amber-500/30'
+                                : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {r.dohPaddingStatus === 'padded-468'
+                            ? 'PAD 468B ✓'
+                            : r.dohPaddingStatus === 'padded-128'
+                              ? 'PAD 128B ✓'
+                              : r.dohPaddingStatus === 'padded-unaligned'
+                                ? `PAD ${r.padding?.packetWireSize ?? '?'}B`
+                                : 'UNPADDED'}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-slate-400">TIMEOUT / UNREACHABLE</span>
+                  )}
+                </div>
+
+                {/* CNAME & A / AAAA Answer Chips */}
+                <div className="rounded-lg border border-slate-200/70 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/50 px-2.5 py-1.5 space-y-1 font-mono min-w-0">
+                  {r.cnameChain && r.cnameChain.length > 0 && (
+                    <div className="text-[10.5px] text-cyan-700 dark:text-cyan-300 break-all">
+                      CNAME → <HostnameBadge hostname={r.cnameChain[r.cnameChain.length - 1]!} />
+                    </div>
+                  )}
+                  {allIps.length === 0 ? (
+                    <div className="text-[11px] font-sans italic text-slate-400">
+                      No A / AAAA records returned
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1">
+                      {allIps.slice(0, 6).map((ip) => (
+                        <span
+                          key={ip}
+                          className={`rounded px-1.5 py-0.5 text-[11px] break-all ${
+                            r.isSinkholed
+                              ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/40 font-bold'
+                              : 'bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <IpHoverBadge ip={ip} />
+                        </span>
+                      ))}
+                      {allIps.length > 6 && (
+                        <span className="text-[10px] text-slate-400 self-center">
+                          +{allIps.length - 6} more
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* RFC 8914 Extended DNS Error (EDE) Callout */}
+                {r.ede.length > 0 && (
+                  <div className="space-y-1">
+                    {r.ede.map((e, i) => (
+                      <div
+                        key={i}
+                        className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 font-mono text-[11px] space-y-0.5"
+                      >
+                        <div className="font-semibold text-amber-800 dark:text-amber-200">
+                          EDE {e.infoCode}: {e.name}
+                        </div>
+                        {e.extraText && (
+                          <div className="text-[10.5px] text-slate-600 dark:text-slate-300 break-words">
+                            {e.extraText}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Footer: SOA Serial, DNSKEY Tags & 1-Tap Wire / Hex Buttons */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] text-slate-500">
+                    <span>
+                      SOA:{' '}
+                      <strong className="text-slate-800 dark:text-slate-200">
+                        {r.soaSerial ?? '—'}
+                      </strong>
+                    </span>
+                    {r.dnskeyKeyTags.length > 0 && (
+                      <span>DNSKEY: #{r.dnskeyKeyTags.join(', #')}</span>
+                    )}
+                  </div>
+
+                  {resolverWireQuery && onInspectWireQuery && (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="consensus-mobile-wire-btn"
+                        data-wire-active={isResolverDigActive ? 'true' : undefined}
+                        onClick={() => onInspectWireQuery(resolverWireQuery.id, 'dig')}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer ${
+                          isResolverDigActive
+                            ? 'border-cyan-500 bg-cyan-500 text-slate-950 font-semibold'
+                            : 'border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-slate-50 dark:bg-slate-950 font-medium text-cyan-700 dark:text-cyan-300'
+                        }`}
+                      >
+                        <Terminal className="w-3 h-3" />
+                        <span>Wire</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="consensus-mobile-hex-btn"
+                        data-wire-active={isResolverHexActive ? 'true' : undefined}
+                        onClick={() => onInspectWireQuery(resolverWireQuery.id, 'hex-resp')}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer ${
+                          isResolverHexActive
+                            ? 'border-cyan-500 bg-cyan-500 text-slate-950 font-semibold'
+                            : 'border-slate-200 dark:border-slate-700 hover:border-cyan-500 bg-slate-50 dark:bg-slate-950 font-medium text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Binary className="w-3 h-3" />
+                        <span>Hex</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Desktop Multi-Resolver Table (>= md, or Mobile when Table view is selected) */}
+        <div
+          data-testid="consensus-matrix-desktop-table"
+          className={
+            resolverMobileLayout === 'table'
+              ? 'block overflow-x-auto'
+              : 'hidden md:block overflow-x-auto'
+          }
+        >
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
